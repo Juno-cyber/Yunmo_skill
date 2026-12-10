@@ -12,6 +12,7 @@ python3 scripts/yunmo.py DEVICE_IP elements 7
 python3 scripts/yunmo.py DEVICE_IP layout 2
 python3 scripts/yunmo.py DEVICE_IP show 7
 python3 scripts/yunmo.py DEVICE_IP show 7 --refresh-mode full
+python3 scripts/yunmo.py DEVICE_IP show 7 --sound helper_done
 python3 scripts/yunmo.py DEVICE_IP home
 python3 scripts/yunmo.py DEVICE_IP home --page 7 --timeout-min 2
 python3 scripts/yunmo.py DEVICE_IP name --set "书桌云墨"

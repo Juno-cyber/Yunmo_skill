@@ -64,6 +64,7 @@ def main(argv=None):
     show = sub.add_parser("show")
     show.add_argument("page", type=int, choices=range(1, 16))
     show.add_argument("--refresh-mode", choices=("auto", "full", "partial"), default="auto")
+    show.add_argument("--sound", choices=("default", "helper_done", "silent"), default="default")
     home = sub.add_parser("home", help="read, or set both page and timeout in minutes")
     home.add_argument("--page", type=int, choices=range(1, 16))
     home.add_argument("--timeout-min", type=int, choices=range(61))
@@ -122,10 +123,13 @@ def main(argv=None):
         result = client.call("fridge.page.element.control", {"action": "list", "page": args.page})
     elif args.command == "show":
         existing_page(client, args.page)
-        result = client.call("fridge.pagemanager", {
+        show_args = {
             "target_page": args.page,
             "refresh_mode": args.refresh_mode,
-        })
+        }
+        if args.sound != "default":
+            show_args["sound"] = args.sound
+        result = client.call("fridge.pagemanager", show_args)
     elif args.command == "layout":
         existing_page(client, args.page)
         result = client.http_json(f"/api/page_layout?page={args.page}")
