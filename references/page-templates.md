@@ -1,6 +1,13 @@
 # Layout templates
 
-Save UTF-8 `.layout` files; validate with `quick_page_builder.py IP PAGE FILE --check`,
+**优先推荐**：对于常见页面无需手写 `.layout` 坐标，直接使用：
+- `scripts/compose_page.py --list`（8 套纯标准库零重叠预设：`clock / todo / quote / countdown / dashboard / status / photo / brief`）
+- `scripts/render_card.py --list`（5 套 1-bpp 圆角阴影卡片 / 折线图 / 打卡热力图 / 混合时钟）
+- `scripts/img_to_epaper.py`（任意图片转 1-bpp 墨水屏位图，支持 Atkinson 抖动 / 线稿 / 二维码）
+
+详细配色/留白规范与示例见 [visual-playbook.md](visual-playbook.md)。
+
+若需要手写自定义布局：Save UTF-8 `.layout` files; validate with `quick_page_builder.py IP PAGE FILE --check --strict --sanitize [--preview out.png]`,
 then run the same command without `--check`. `refresh` presents once after readback.
 All element writes have `refresh:false`. `switch PAGE` is a compatibility alias
 for the final presentation, not an instruction to show an intermediate screen.

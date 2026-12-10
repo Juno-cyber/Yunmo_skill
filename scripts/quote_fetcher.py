@@ -18,6 +18,8 @@ Usage:
 """
 import argparse, json, os, random, re, sys, urllib.request, datetime
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+BUILTIN_POOL = os.path.join(os.path.dirname(SCRIPT_DIR), 'assets', 'quotes_fallback.json')
 POOL = os.path.expanduser('~/.hermes/yunmo_canvas/content_pool.md')
 HIST = os.path.expanduser('~/.hermes/yunmo_canvas/history.jsonl')
 QLOG = os.path.expanduser('~/.hermes/yunmo_canvas/quote_log.jsonl')
@@ -95,19 +97,30 @@ def fetch_iciba():
     return {'text': text, 'source': '每日一句', 'category': 'iciba'}
 
 def fetch_pool():
-    """Local fallback: random line from content pool, category tag stripped."""
-    if not os.path.exists(POOL):
-        return {'text': '今天很安静。', 'source': '本地', 'category': 'pool'}
-    lines = []
-    with open(POOL, encoding='utf-8') as pool_file:
-        for ln in pool_file:
-            m = re.match(r'^- \[([^\]]+)\]\s*(.+)$', ln.strip())
-            if m:
-                lines.append((m.group(2).strip(), m.group(1)))
-    if not lines:
-        return {'text': '今天很安静。', 'source': '本地', 'category': 'pool'}
-    text, tag = random.choice(lines)
-    return {'text': text, 'source': fmt_source('素材池', tag), 'category': 'pool'}
+    """Local fallback: user content pool first, then built-in assets/quotes_fallback.json."""
+    if os.path.exists(POOL):
+        lines = []
+        with open(POOL, encoding='utf-8') as pool_file:
+            for ln in pool_file:
+                m = re.match(r'^- \[([^\]]+)\]\s*(.+)$', ln.strip())
+                if m:
+                    lines.append((m.group(2).strip(), m.group(1)))
+        if lines:
+            text, tag = random.choice(lines)
+            return {'text': text, 'source': fmt_source('素材池', tag), 'category': 'pool'}
+    if os.path.exists(BUILTIN_POOL):
+        try:
+            with open(BUILTIN_POOL, encoding='utf-8') as handle:
+                items = json.load(handle)
+            if isinstance(items, list) and items:
+                pick = random.choice(items)
+                text = str(pick.get('text', '')).strip()
+                source = str(pick.get('source', '')).strip() or fmt_source('本地', pick.get('tag', ''))
+                if text:
+                    return {'text': text, 'source': source, 'category': 'pool'}
+        except (OSError, ValueError):
+            pass
+    return {'text': '今天很安静。', 'source': '本地', 'category': 'pool'}
 
 def parse_history_time(value):
     """Parse supported ISO-like timestamps from the history file."""

@@ -64,10 +64,28 @@ python3 scripts/yunmo.py DEVICE_IP name --set "书桌云墨"
 python3 scripts/install_skill.py --agent hermes --dry-run
 python3 scripts/install_skill.py --agent hermes
 python3 scripts/install_skill.py --agent codex
+python3 scripts/install_skill.py --agent dsh --with-a2a --pair
 python3 scripts/install_skill.py --target /path/to/your-agent/skills/yunmo-control
 ```
 
-默认分别安装到 `~/.hermes/skills/smart-home/yunmo-control` 和 `$CODEX_HOME/skills/yunmo-control`（未设置时为 `~/.codex/skills/yunmo-control`）。`--target` 或 `YUNMO_SKILL_DIR` 可指定其他运行环境。安装会清理受管理目录里的过期同类文件，拒绝符号链接与危险路径。
+默认分别安装到 `~/.hermes/skills/smart-home/yunmo-control`、`$CODEX_HOME/skills/yunmo-control`（未设置时为 `~/.codex/skills/yunmo-control`）和 `$DSH_HOME/skills/yunmo-control`（未设置时为 `~/.dsh/skills/yunmo-control`）。`--target` 或 `YUNMO_SKILL_DIR` 可指定其他运行环境。安装会清理受管理目录里的过期同类文件，拒绝符号链接与危险路径。
+
+### DeepSeek Harness (DSH) 免配置 A2A 协同（云墨语音直驱电脑算力）
+
+执行 `--agent dsh --with-a2a` 会把 `a2a/` 包装为 DSH 原生插件包 `dsh-yunmo-a2a` 安装到 `$DSH_HOME/profiles/web/`，并生成 `0600` 权限的 `$DSH_HOME/yunmo-a2a.json`（自动生成 256-bit Bearer Token、默认 10 次/分钟限流、默认复用历史会话、仅新建会话时设 `workspace-write` 初始权限且不覆盖会话中手动调整的权限等级）：
+
+```bash
+# 一键安装 Skill + 注册 DSH 原生插件 + 自动扫描配对云墨
+./deploy.sh --agent dsh --with-a2a --pair
+
+# 查看注册与运行状态 / 命令行启停 / 卸载注册
+python3 scripts/install_skill.py --agent dsh --a2a-status
+python3 scripts/install_skill.py --agent dsh --disable-a2a
+python3 scripts/install_skill.py --agent dsh --enable-a2a
+python3 scripts/install_skill.py --agent dsh --uninstall-a2a
+```
+
+安装完成后，平时直接正常启动 DSH（桌面端或 `dsh web`）即可自动就绪，无需 `--patch` 参数；在 DSH「插件」页面里会直接显示 **`dsh-yunmo-a2a`** 开关，点关闭即刻释放 `:3081` 端口，点开启即刻恢复，无需重启 DSH。
 
 ## 发现与刷新
 
@@ -79,11 +97,21 @@ python3 scripts/install_skill.py --target /path/to/your-agent/skills/yunmo-contr
 
 控制服务无认证，只用于可信局域网；不要把 8080 或本地代理暴露到公网。故障排查见 [pitfalls.md](references/pitfalls.md)。
 
+## 视觉排版与图像处理（零依赖优先）
+
+针对 296×128 黑白墨水屏与轻量模型（如 DeepSeek）提供确定性排版、防错校验与 1-bpp 图形渲染脚本，全部核心流程仅依赖 Python 3.10+ 标准库：
+
+- `scripts/compose_page.py`：8 套零重叠预设版式（`clock / todo / quote / countdown / dashboard / status / photo / brief`），自动算坐标、折行与缺字清洗，支持 `--preview` 与 `--apply DEVICE_IP PAGE_ID`。
+- `scripts/render_card.py`：5 套 1-bpp 设计师风格混合卡片（`clock-card / big-metric / sparkline / heatmap / poster-card`），支持圆角阴影卡片、反白胶囊标签、折线图、打卡热力图，并在时钟页自动保留原生 56px 实时走时与日期。
+- `scripts/img_to_epaper.py`：通用图片转 1-bpp 墨水屏位图（支持 Atkinson 抖动、Floyd-Steinberg、Otsu 线稿与二维码硬阈值，带 Pillow 时支持 PNG/JPG/WebP，无 Pillow 时支持 BMP/PGM/PPM/PBM）。
+- `scripts/quick_page_builder.py`：支持 `--check --strict --sanitize`（碰撞检测 + 缺字自动替换/剔除）与 `--preview out.png` 离线 2x 预览图。
+- 量化美学规范与 Few-shot 示例见 [视觉美化手册](references/visual-playbook.md)。
+
 ## 可选功能与验证
 
 - `pixel_art_generator.py`：25 个内置 24×24 图标。
 - `zentangle_generator.py`：程序化线稿；依赖 NumPy，PNG 预览另需 Pillow。
-- `quote_fetcher.py`：文案与去重。`crash_log.py`：串口日志，需要 pyserial。
+- `quote_fetcher.py`：文案与去重（内置 `assets/quotes_fallback.json` 离线兜底）。`crash_log.py`：串口日志，需要 pyserial。
 - 定时刷新仅在用户需要时配置；使用 Hermes 时按需读取 [定时任务说明](references/hermes-workflow.md) 和共享模板。
 
 ```bash

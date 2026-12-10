@@ -19,6 +19,12 @@ import urllib.request
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
+from epaper_utils import (
+    MonoCanvas,
+    find_unsafe_glyphs,
+    sanitize_text,
+    write_grayscale_png,
+)
 from pixel_art_generator import ARTISTS, to_bitmap
 
 SCREEN_WIDTH = 296
@@ -368,7 +374,10 @@ def validate_element(command, args, line_number):
         else:
             left = args["x"] + max_width - line_width
         if left < 0 or left + line_width > SCREEN_WIDTH:
-            raise BuildError(f"line {line_number}: estimated text position exceeds the 296px width")
+            hint = ""
+            if align == "center" and args["x"] > 30:
+                hint = " (hint: align=center centers within [x, x+max_width]; for full-screen center use x=10 max_width=276, not x=148)"
+            raise BuildError(f"line {line_number}: estimated text position exceeds the 296px width{hint}")
         line_count = max(1, math.ceil(text_width / max_width))
         if args["y"] + line_count * (font_size + 2) > SCREEN_HEIGHT:
             raise BuildError(f"line {line_number}: estimated wrapped text exceeds the 128px height")
@@ -407,7 +416,201 @@ def validate_element(command, args, line_number):
             raise BuildError(f"line {line_number}: line endpoints must be different")
 
 
-def parse_layout(layout_text, page):
+def element_bounds(command, args):
+    """Return estimated (x1, y1, x2, y2) pixel bounding box for overlap checks and previews."""
+    if command == "text":
+        font_size = args.get("font_size", 16)
+        sample_text = args["text"]
+        if args.get("dynamic_type") == "clock":
+            sample_text = "00:00"
+        elif args.get("dynamic_type") == "date":
+            sample_text = "2026-12-07 周一"
+        text_width = estimate_text_width(sample_text, font_size)
+        max_width = args.get("max_width", 276)
+        line_width = min(text_width, max_width)
+        align = args.get("align", "left")
+        if align == "left":
+            left = args["x"]
+        elif align == "center":
+            left = args["x"] + (max_width - line_width) / 2
+        else:
+            left = args["x"] + max_width - line_width
+        line_count = max(1, math.ceil(text_width / max_width))
+        height = font_size if line_count == 1 else line_count * (font_size + 2) - 2
+        return (int(left), int(args["y"]), int(math.ceil(left + line_width)), int(args["y"] + height))
+    if command in ("rect", "image", "pixart"):
+        w = args.get("w", 24 if command == "pixart" else 0)
+        h = args.get("h", 24 if command == "pixart" else 0)
+        return (int(args["x"]), int(args["y"]), int(args["x"] + w), int(args["y"] + h))
+    if command == "line":
+        w = max(1, int(args.get("width", 1)))
+        x1, x2 = sorted((int(args["x1"]), int(args["x2"])))
+        y1, y2 = sorted((int(args["y1"]), int(args["y2"])))
+        return (x1, y1, max(x2 + 1, x1 + w), max(y2 + 1, y1 + w))
+    return None
+
+
+def _boxes_overlap(a, b):
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def _box_contains(outer, inner, pad=1):
+    return (
+        outer[0] + pad <= inner[0]
+        and outer[1] + pad <= inner[1]
+        and outer[2] - pad >= inner[2]
+        and outer[3] - pad >= inner[3]
+    )
+
+
+def analyze_layout_warnings(commands):
+    """Return high-signal layout warnings: element overlaps and firmware-unsafe glyphs."""
+    warnings = []
+    items = []
+    for command, args, line_number in commands:
+        if command in ("clear", "refresh", "switch"):
+            continue
+        if command == "text" and not args.get("dynamic_type"):
+            bad = find_unsafe_glyphs(args["text"])
+            if bad:
+                rendered = ", ".join(repr(ch) for ch in bad[:6])
+                warnings.append(
+                    f"line {line_number} ({args['id']}): firmware wqy gb2312 font may drop/garble {rendered}; "
+                    f"use ASCII '-' or pass --sanitize"
+                )
+        box = element_bounds(command, args)
+        if box is not None:
+            items.append((command, args, line_number, box))
+
+    for i in range(len(items)):
+        cmd_a, args_a, line_a, box_a = items[i]
+        for j in range(i + 1, len(items)):
+            cmd_b, args_b, line_b, box_b = items[j]
+            if not _boxes_overlap(box_a, box_b):
+                continue
+            # Hollow card borders intentionally enclose interior elements.
+            if cmd_a == "rect" and not args_a.get("filled", False) and _box_contains(box_a, box_b):
+                continue
+            if cmd_b == "rect" and not args_b.get("filled", False) and _box_contains(box_b, box_a):
+                continue
+            # Stacked progress bar: filled rect inside hollow rect of same/enclosing bounds is valid.
+            if cmd_a == "rect" and cmd_b == "rect" and (args_a.get("filled", False) != args_b.get("filled", False)):
+                outer, inner = (box_b, box_a) if args_a.get("filled", False) else (box_a, box_b)
+                if outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]:
+                    continue
+            # Full-canvas or large background artwork intentionally hosts overlaid native elements.
+            if cmd_a == "image" and (box_a[2] - box_a[0]) >= 200 and (box_a[3] - box_a[1]) >= 90 and _box_contains(box_a, box_b, pad=0):
+                continue
+            if cmd_b == "image" and (box_b[2] - box_b[0]) >= 200 and (box_b[3] - box_b[1]) >= 90 and _box_contains(box_b, box_a, pad=0):
+                continue
+            suggest_y = box_a[3] + 4
+            warnings.append(
+                f"overlap: {args_a['id']} (line {line_a}, {box_a}) intersects {args_b['id']} (line {line_b}, {box_b})"
+                + (f"; try moving {args_b['id']} to y>={suggest_y}" if suggest_y < SCREEN_HEIGHT - 12 else "")
+            )
+    return warnings
+
+
+def render_layout_preview(commands, path, scale=2, asset_dir=None):
+    """Render an offline 296x128 preview PNG using only stdlib (for visual inspection before pushing)."""
+    canvas = MonoCanvas(SCREEN_WIDTH, SCREEN_HEIGHT)
+    # Build a grayscale layer (255=white, 215=subtle guide, 175=text cell fill, 0=black ink)
+    gray = [[255] * SCREEN_WIDTH for _ in range(SCREEN_HEIGHT)]
+
+    def mark_gray(x, y, val):
+        if 0 <= x < SCREEN_WIDTH and 0 <= y < SCREEN_HEIGHT:
+            gray[y][x] = min(gray[y][x], val)
+
+    # Outer frame border guide
+    for x in range(SCREEN_WIDTH):
+        mark_gray(x, 0, 200)
+        mark_gray(x, SCREEN_HEIGHT - 1, 200)
+    for y in range(SCREEN_HEIGHT):
+        mark_gray(0, y, 200)
+        mark_gray(SCREEN_WIDTH - 1, y, 200)
+
+    for command, args, _ in commands:
+        if command in ("clear", "refresh", "switch"):
+            continue
+        if command == "rect":
+            if args.get("filled", False):
+                canvas.fill_rect(args["x"], args["y"], args["w"], args["h"], 1)
+            else:
+                canvas.draw_rect(args["x"], args["y"], args["w"], args["h"], thickness=1, value=1)
+        elif command == "line":
+            canvas.draw_line(args["x1"], args["y1"], args["x2"], args["y2"], width=args.get("width", 1), value=1)
+        elif command == "pixart":
+            canvas.blit_1bpp(to_bitmap(ARTISTS[args["art"]]()), 24, 24, args["x"], args["y"])
+        elif command == "image":
+            x, y, w, h = args["x"], args["y"], args["w"], args["h"]
+            loaded = False
+            if asset_dir:
+                for candidate in (args["name"], args["name"] + ".bin"):
+                    full = os.path.join(asset_dir, candidate)
+                    if os.path.isfile(full):
+                        with open(full, "rb") as asset_file:
+                            raw = asset_file.read()
+                        if len(raw) == ((w + 7) // 8) * h:
+                            canvas.blit_1bpp(raw, w, h, x, y)
+                            loaded = True
+                            break
+            if not loaded:
+                for py in range(y, min(SCREEN_HEIGHT, y + h)):
+                    for px in range(x, min(SCREEN_WIDTH, x + w)):
+                        if px in (x, x + w - 1) or py in (y, y + h - 1) or ((px + py) % 6 == 0):
+                            mark_gray(px, py, 160)
+                canvas.draw_ascii(args["name"][:10], x + 3, y + 3, scale=1, value=1)
+        elif command == "text":
+            box = element_bounds(command, args)
+            font_size = args.get("font_size", 16)
+            sample = args["text"]
+            if args.get("dynamic_type") == "clock":
+                sample = "08:30"
+            elif args.get("dynamic_type") == "date":
+                sample = "2026-12-07"
+            # Subtle bounding box tint so alignment & spacing are obvious
+            for py in range(max(0, box[1]), min(SCREEN_HEIGHT, box[3])):
+                for px in range(max(0, box[0]), min(SCREEN_WIDTH, box[2])):
+                    mark_gray(px, py, 232)
+            if args.get("dynamic_type") == "clock" and font_size == 56:
+                clock_w = len(sample) * 6 * 4 - 4
+                cx_clk = box[0] + max(0, (box[2] - box[0] - clock_w) // 2)
+                canvas.draw_big_digits(sample, cx_clk, box[1] + 12, scale=4, value=1)
+            else:
+                cx, cy = box[0], box[1]
+                max_x = min(SCREEN_WIDTH, box[0] + args.get("max_width", 276))
+                for ch in sample:
+                    cw = font_size if unicodedata.east_asian_width(ch) in ("W", "F", "A") else math.ceil(font_size / 2)
+                    if cx + cw > max_x:
+                        cx = box[0]
+                        cy += font_size + 2
+                    if cy + font_size > SCREEN_HEIGHT:
+                        break
+                    if ord(ch) < 128 and ch.upper() in FONT_5X7_PREVIEW:
+                        scale_c = 2 if font_size >= 16 else 1
+                        y_off = max(0, (font_size - 7 * scale_c) // 2)
+                        canvas.draw_ascii(ch, cx, cy + y_off, scale=scale_c, value=1)
+                    elif ord(ch) >= 128:
+                        # Clean glyph block representing a Chinese character footprint
+                        pad = 2 if font_size >= 14 else 1
+                        canvas.draw_rect(cx + pad, cy + pad, max(4, cw - 2 * pad), max(4, font_size - 2 * pad), 1, 1)
+                        canvas.draw_line(cx + pad + 2, cy + font_size // 2, cx + cw - pad - 3, cy + font_size // 2, 1, 1)
+                    cx += cw
+
+    # Composite black ink from MonoCanvas onto grayscale preview
+    for y in range(SCREEN_HEIGHT):
+        row = canvas.grid[y]
+        g_row = gray[y]
+        for x in range(SCREEN_WIDTH):
+            if row[x]:
+                g_row[x] = 0
+    write_grayscale_png(gray, path, scale=scale)
+
+
+from epaper_utils import FONT_5X7 as FONT_5X7_PREVIEW
+
+
+def parse_layout(layout_text, page, sanitize=False):
     if not 2 <= page <= 15:
         raise BuildError("page must be an existing custom page from 2 to 15; chat page 1 is read-only")
     commands = []
@@ -459,6 +662,10 @@ def parse_layout(layout_text, page):
             args["y1"] = horizontal_y
             args["y2"] = horizontal_y
             command = "line"
+        if command == "text" and sanitize and isinstance(args.get("text"), str) and not args.get("dynamic_type"):
+            cleaned = sanitize_text(args["text"])
+            if cleaned:
+                args["text"] = cleaned
         validate_element(command, args, line_number)
         if args.get("refresh", False):
             raise BuildError(f"line {line_number}: element refresh must be false; use one final refresh command")
@@ -602,9 +809,9 @@ def require_page(client, page, editable=False):
     return entry
 
 
-def build_page(client, page, layout_text, delay=0.0, output=print, backup_path=None):
+def build_page(client, page, layout_text, delay=0.0, output=print, backup_path=None, sanitize=False):
     """Validate the entire layout before applying any device mutation."""
-    commands = parse_layout(layout_text, page)
+    commands = parse_layout(layout_text, page, sanitize=sanitize)
     require_page(client, page, editable=True)
     has_clear = any(command == "clear" for command, _, _ in commands)
     prepare_images(client, commands)
@@ -686,6 +893,10 @@ def make_parser():
     parser.add_argument("--backup", help="write a restorable pre-clear element snapshot to this JSON file")
     parser.add_argument("--allow-public", action="store_true", help="allow a public target (unsafe; LAN-only by default)")
     parser.add_argument("--check", action="store_true", help="validate only; do not contact or mutate the device")
+    parser.add_argument("--sanitize", action="store_true", help="auto-replace/strip firmware-unsafe glyphs (e.g. · — emoji)")
+    parser.add_argument("--strict", action="store_true", help="fail validation when overlap or unsafe-glyph warnings exist")
+    parser.add_argument("--preview", help="write an offline 296x128 preview PNG to this path")
+    parser.add_argument("--asset-dir", help="optional directory of .bin image assets for --preview rendering")
     return parser
 
 
@@ -717,14 +928,22 @@ def main(argv=None):
                 layout_text = read_layout_stream(handle, args.layout)
         except OSError as exc:
             raise BuildError(f"cannot read layout: {exc}") from exc
-    commands = parse_layout(layout_text, args.page)
+    commands = parse_layout(layout_text, args.page, sanitize=args.sanitize)
+    warnings = analyze_layout_warnings(commands)
+    for warning in warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    if args.preview:
+        render_layout_preview(commands, args.preview, scale=2, asset_dir=args.asset_dir)
+        print(f"Preview: {args.preview}")
+    if args.strict and warnings:
+        raise BuildError(f"strict layout check failed with {len(warnings)} warning(s)")
     if args.check:
         element_count = sum(command not in ("clear", "switch", "refresh") for command, _, _ in commands)
         print(f"Valid: {element_count} element(s), {len(commands)} command(s)")
         return 0
     client = DeviceClient(args.host, port=args.port, timeout=args.timeout, allow_public=args.allow_public)
     client.health()
-    build_page(client, args.page, layout_text, delay=args.delay, backup_path=args.backup)
+    build_page(client, args.page, layout_text, delay=args.delay, backup_path=args.backup, sanitize=args.sanitize)
     return 0
 
 

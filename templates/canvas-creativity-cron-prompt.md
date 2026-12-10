@@ -1,6 +1,6 @@
 # 画布自动刷新 Cron Prompt 模板
 
-> 适用：云墨墨水屏设备（固件 2.5.2.9，已有自定义页面），每 30 分钟自动刷新 canvas 画布。
+> 适用：云墨墨水屏设备（固件 2.5.2.12，已有自定义页面），每 30 分钟自动刷新 canvas 画布。
 > 用法：让 cronjob 引用本文件；设备地址在运行时自动发现，不在模板中保存私有配置。
 > 关联：`references/canvas-creativity.md`（三层防重复机制）、`references/hermes-workflow.md`（cron 模式说明）。
 >
@@ -97,7 +97,7 @@ heart, star, note, diamond, smiley, arrow, check, sun, moon, house, bolt, coffee
 - 中文宽度: 16px at font=16, 12px at font=12
 - 每行中文16px最多18字，12px最多24字
 - 水平分割线必须使用 builder DSL：`hline id=sep x1=16 x2=280 y=72 width=1`。`hline` 只接收一个 y 并生成相同的 y1/y2；不要用 x/y 代替 x1/y1，也不要把起点留给工具默认值
-- 字体只有2种: ≤12→12px, >12→16px
+- 字体支持 12 / 14 / 16px（文泉驿）以及原生动态时钟 56px（Fredoka）
 - 一行最多两条独立 text 元素（不同 y）
 - 实践留白原则，不要信息过载
 ```

@@ -45,7 +45,8 @@
 2. 失败则换类别重试（`--cat i` → `--cat k` → `--source jinrishici` → `--source iciba`）
 3. 连续 3 源失败才允许数据钩子/素材池
 4. 禁止不调用 quote_fetcher 就自称"一言来源"；台账 text 必须带真实出处
-5. 数据脚注各项之间也用 `·` 分隔（如「晴 31°C · 距立秋 2 天 · 晚间」）；上屏前逐字检查无连写
+5. 数据脚注各项之间统一用 ASCII `-` 或 `/` 分隔（如「晴 31C - 距立秋 2 天 - 晚间」，禁用 `·` 和 `・`）；上屏前逐字检查或使用 `--sanitize` 自动清洗。
+6. 若运行环境不存在 `~/.hermes/yunmo_canvas/content_pool.md`，`quote_fetcher.py --source pool` 会自动使用仓库内置的 `assets/quotes_fallback.json` 离线兜底文案池。
 
 ### 3. 数据层：真实世界钩子
 

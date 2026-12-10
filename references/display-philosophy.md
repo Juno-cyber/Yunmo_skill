@@ -143,10 +143,10 @@ python3 scripts/pixel_art_generator.py --upload <IP>
 
 - 屏幕尺寸: 296×128
 - 安全区域: x ∈ [5, 291], y ∈ [5, 123]
-- 字体: 仅 12px 和 16px 两种
-- 中文宽度: 16px at font=16, 12px at font=12
+- 字体: 文泉驿 12px / 14px / 16px，以及原生动态时钟专用的 56px（Fredoka）
+- 中文宽度: 16px at font=16, 14px at font=14, 12px at font=12
 - 像素画: 24×24, 可用作图标、分隔装饰、情绪表达
-- 留白是设计选择，不是缺陷
+- 留白是设计选择，不是缺陷；优先使用 `compose_page.py` / `render_card.py`（见 [视觉美化手册](visual-playbook.md)）避免手算坐标出错
 
 ### 日常刷新工作流
 
