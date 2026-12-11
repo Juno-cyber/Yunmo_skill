@@ -858,6 +858,7 @@ function readArpNeighborIps() {
       if (!err && stdout) {
         const matches = stdout.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || []
         for (const ip of matches) {
+          if (ip.endsWith('.0') || ip.endsWith('.255')) continue
           if (isPrivateOrLoopbackAddress(ip) && !isLoopbackAddress(ip)) ips.add(ip)
         }
       }
@@ -867,6 +868,7 @@ function readArpNeighborIps() {
 }
 
 function browseMdnsIps(defaultPort = 8080) {
+  if (platform() === 'win32') return Promise.resolve([])
   return new Promise((resolveIps) => {
     const ips = new Set()
     const cmd = platform() === 'darwin' ? 'dns-sd' : 'avahi-browse'
@@ -1971,7 +1973,13 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (webCtx) => {
       const guardOwner = (handler) => async (req, res, peer) => {
-        if (peer?.principal?.kind !== 'owner') {
+        const principalKind = peer?.principal?.kind
+        if (principalKind !== undefined) {
+          if (principalKind !== 'owner') {
+            sendJson(res, 403, { error: 'owner access required' })
+            return
+          }
+        } else if (!isLoopbackAddress(normalizeRemoteAddress(req?.socket?.remoteAddress))) {
           sendJson(res, 403, { error: 'owner access required' })
           return
         }

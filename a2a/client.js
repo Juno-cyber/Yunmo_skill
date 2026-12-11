@@ -4,13 +4,9 @@
  * and Settings dialog so users can scan LAN Yunmo devices and toggle which
  * devices enable the XiaoBangShou helper without editing JSON files.
  */
-window.__ModuleLoader__.load({
-  id: 'dsh-yunmo-a2a',
-  meta() {
-    return {
-      stylesheets: {
-        'yunmo-a2a.css': {
-          text: () => `
+;(() => {
+const YUNMO_STYLE_ID = 'dsh-yunmo-a2a-style'
+const YUNMO_CSS = `
 /* Hide the raw file:// code source path and redundant single-component rows block only on dsh-yunmo-a2a's detail page. */
 [data-plugin-detail="dsh-yunmo-a2a"] [data-plugin-source] dl > div:first-child,
 [data-plugin-detail="dsh-yunmo-a2a"] [data-plugin-rows] {
@@ -353,7 +349,38 @@ window.__ModuleLoader__.load({
   border-color: color-mix(in srgb, #16a34a 38%, transparent);
   background: color-mix(in srgb, #16a34a 12%, transparent);
 }
-`,
+@media (prefers-color-scheme: dark) {
+  .ym-detail-badge[data-online="true"] {
+    color: #4ade80;
+  }
+}
+`
+
+function mountYunmoStylesheet() {
+  if (typeof document === 'undefined' || !document.head) return () => {}
+  let styleEl = document.getElementById(YUNMO_STYLE_ID)
+  if (!styleEl) {
+    styleEl = document.createElement('style')
+    styleEl.id = YUNMO_STYLE_ID
+    styleEl.setAttribute('data-yunmo-a2a-style', 'true')
+    document.head.appendChild(styleEl)
+  }
+  if (styleEl.textContent !== YUNMO_CSS) {
+    styleEl.textContent = YUNMO_CSS
+  }
+  return () => {
+    const current = document.getElementById(YUNMO_STYLE_ID)
+    if (current && current.parentNode) current.parentNode.removeChild(current)
+  }
+}
+
+window.__ModuleLoader__.load({
+  id: 'dsh-yunmo-a2a',
+  meta() {
+    return {
+      stylesheets: {
+        'yunmo-a2a.css': {
+          text: () => YUNMO_CSS,
         },
       },
     }
@@ -665,6 +692,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        ctx.effect(() => mountYunmoStylesheet())
         ctx.effect(() => ctx.locale.register('yunmoA2a', {
           zh: {
             settingsLabel: '云墨小帮手',
@@ -847,3 +875,4 @@ window.__ModuleLoader__.load({
     }
   },
 })
+})()
