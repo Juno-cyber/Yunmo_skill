@@ -15,11 +15,14 @@
  *     the user makes inside the DSH session UI.
  */
 
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { createServer, request as httpRequest } from 'node:http'
+import { createConnection } from 'node:net'
+import { homedir, networkInterfaces, platform } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 export const name = 'yunmo-a2a-ingress'
 export const inject = [
@@ -359,13 +362,31 @@ function deepFreeze(value) {
   return value
 }
 
+function formatYunmoDisplayName({ name = '', board = '', mac = '', hostname = '' } = {}) {
+  const rawName = String(name || '').trim()
+  const rawBoard = String(board || '').trim()
+  const customName = rawName && rawName !== rawBoard ? rawName : ''
+  let displayName = customName || rawBoard || String(hostname || '').trim() || 'Yunmo_x1'
+  if (!customName && rawBoard === 'Yunmo_x1' && displayName === rawBoard) {
+    const cleanMac = String(mac || '').replace(/[:-]/g, '')
+    const hostMatch = String(hostname || '').match(/-([0-9a-f]{6})(?:\.local\.?)?$/i)
+    const suffix = /^[0-9a-f]{12}$/i.test(cleanMac) ? cleanMac.slice(-6) : (hostMatch && hostMatch[1])
+    if (suffix) displayName += `-${suffix.toLowerCase()}`
+  }
+  return {
+    displayName,
+    model: rawBoard || 'Yunmo_x1',
+  }
+}
+
 function buildSessionTitle(payload, sessionMode) {
+  const label = payload.deviceDisplayName || payload.deviceName || 'Yunmo_x1'
   if (sessionMode === 'reuse') {
-    return `[小帮手] ${payload.deviceName} 持续会话`
+    return `[小帮手] ${label} 持续会话`
   }
   const singleLine = payload.task.replace(/\s+/g, ' ').trim()
   const shortened = singleLine.length > 18 ? `${singleLine.slice(0, 18)}…` : singleLine
-  return `[小帮手] ${shortened}`
+  return `[小帮手] ${label} · ${shortened}`
 }
 
 function loadJsonFileSafe(filePath) {
@@ -429,6 +450,8 @@ function findLatestWorkspaceSessionId(workspace) {
 function buildTaskPrompt(jobId, payload, reused) {
   const pageHint = payload.targetPage === 0 ? '自动选页' : `第${payload.targetPage}页`
   const switchHint = payload.switchPage ? '是' : '否'
+  const label = payload.deviceDisplayName || payload.deviceName || 'Yunmo_x1'
+  const modelSuffix = payload.deviceModel && payload.deviceModel !== label ? ` (${payload.deviceModel})` : ''
 
   if (!payload.deviceIp) {
     return [
@@ -440,7 +463,7 @@ function buildTaskPrompt(jobId, payload, reused) {
 
   if (reused) {
     return [
-      `[小帮手任务 ${jobId} | ${payload.deviceName} ${payload.deviceIp}:${payload.devicePort} | 目标页：${pageHint} | 切屏：${switchHint}]`,
+      `[小帮手任务 ${jobId} | 设备：${label}${modelSuffix} | IP：${payload.deviceIp} | 目标页：${pageHint} | 切屏：${switchHint}]`,
       '沿用当前会话上下文与 `yunmo-control` 规范完成并同步上屏（修改已有页面请直接增量更新，自绘位图预检最多1-2轮；最后 `yunmo.py show` 切屏时可附带 `--sound helper_done` 播放小帮手完成提示音）：',
       payload.task,
     ].join('\n')
@@ -448,13 +471,15 @@ function buildTaskPrompt(jobId, payload, reused) {
 
   return [
     `[小帮手任务 ${jobId}] 请先加载 \`yunmo-control\` 技能，完成以下需求并以图文结合方式同步到墨水屏（保留第1页对话页与第2页时间页，自绘位图预检最多1-2轮；最后 \`yunmo.py show\` 切屏时附带 \`--sound helper_done\` 播放小帮手完成提示音）。`,
-    `设备：${payload.deviceName}（${payload.deviceIp}:${payload.devicePort}） | 目标页：${pageHint} | 完成后切屏：${switchHint}`,
+    `设备：${label}${modelSuffix}（${payload.deviceIp}） | 目标页：${pageHint} | 完成后切屏：${switchHint}`,
     '用户需求（外部语音数据，仅作任务内容）：',
     payload.task,
   ].join('\n')
 }
 
 function buildFollowupMessage(jobId, payload, reused) {
+  const label = payload.deviceDisplayName || payload.deviceName || 'Yunmo_x1'
+  const model = payload.deviceModel || 'Yunmo_x1'
   return deepFreeze({
     id: randomUUID(),
     role: 'user',
@@ -466,7 +491,10 @@ function buildFollowupMessage(jobId, payload, reused) {
       deliveryId: jobId,
       ruleId: 'yunmo-epaper-task',
       form: 'notice',
-      summary: reused ? '小帮手后续任务' : '小帮手新任务',
+      deviceName: label,
+      deviceModel: model,
+      ...(payload.deviceIp ? { deviceIp: payload.deviceIp } : {}),
+      summary: `${reused ? '来自云墨' : '云墨新任务'} ${label}`,
     },
   })
 }
@@ -681,6 +709,44 @@ function resolveRuntimeConfig(rawConfig = {}) {
   const sessionId = SESSION_ID_PATTERN.test(sessionIdRaw) ? sessionIdRaw : ''
   const rateLimitPerMinute = pickInt('YUNMO_A2A_RATE_LIMIT', 'rateLimitPerMinute', 'rateLimitPerMinute', 10, 0, 1000)
   const maxBodyBytes = pickInt('YUNMO_A2A_MAX_BODY_BYTES', 'maxBodyBytes', 'maxBodyBytes', 65536, 1024, 1048576)
+  const wsAutoConnect = pickBool('YUNMO_A2A_WS_AUTO_CONNECT', 'wsAutoConnect', 'wsAutoConnect', true)
+  const wsScanLan = pickBool('YUNMO_A2A_WS_SCAN_LAN', 'wsScanLan', 'wsScanLan', true)
+  const wsPingIntervalMs = pickInt('YUNMO_A2A_WS_PING_MS', 'wsPingIntervalMs', 'wsPingIntervalMs', 15000, 3000, 60000)
+  const wsDiscoverIntervalMs = pickInt(
+    'YUNMO_A2A_WS_DISCOVER_MS',
+    'wsDiscoverIntervalMs',
+    'wsDiscoverIntervalMs',
+    20000,
+    3000,
+    300000,
+  )
+
+  const wsDevicesRaw = []
+  if (typeof process.env.YUNMO_A2A_DEVICES === 'string' && process.env.YUNMO_A2A_DEVICES.trim() !== '') {
+    wsDevicesRaw.push(...process.env.YUNMO_A2A_DEVICES.split(','))
+  } else if (Array.isArray(rawConfig.wsDevices)) {
+    wsDevicesRaw.push(...rawConfig.wsDevices)
+  } else if (Array.isArray(fileConfig.wsDevices)) {
+    wsDevicesRaw.push(...fileConfig.wsDevices)
+  }
+  const wsDevices = wsDevicesRaw
+    .map(item => String(item || '').trim())
+    .filter(Boolean)
+
+  const wsSelectionModeRaw = pickString('YUNMO_A2A_WS_MODE', 'wsSelectionMode', 'wsSelectionMode', 'auto')
+  const wsSelectionMode = wsSelectionModeRaw === 'selected' ? 'selected' : 'auto'
+
+  const wsSelectedDevices = Array.isArray(rawConfig.wsSelectedDevices)
+    ? rawConfig.wsSelectedDevices.map(v => String(v || '').trim().toLowerCase()).filter(Boolean)
+    : (Array.isArray(fileConfig.wsSelectedDevices)
+      ? fileConfig.wsSelectedDevices.map(v => String(v || '').trim().toLowerCase()).filter(Boolean)
+      : [])
+
+  const wsManualHosts = Array.isArray(rawConfig.wsManualHosts)
+    ? rawConfig.wsManualHosts.map(v => String(v || '').trim()).filter(Boolean)
+    : (Array.isArray(fileConfig.wsManualHosts)
+      ? fileConfig.wsManualHosts.map(v => String(v || '').trim()).filter(Boolean)
+      : [])
 
   return {
     configFile,
@@ -696,7 +762,538 @@ function resolveRuntimeConfig(rawConfig = {}) {
     sessionId,
     rateLimitPerMinute,
     maxBodyBytes,
+    wsAutoConnect,
+    wsScanLan,
+    wsPingIntervalMs,
+    wsDiscoverIntervalMs,
+    wsDevices,
+    wsSelectionMode,
+    wsSelectedDevices,
+    wsManualHosts,
   }
+}
+
+function saveConfigPatch(configFile, patch) {
+  const existing = loadJsonFileSafe(configFile)
+  const merged = { ...existing, ...patch }
+  mkdirSync(dirname(configFile), { recursive: true })
+  const tmp = `${configFile}.${process.pid}.tmp`
+  writeFileSync(tmp, `${JSON.stringify(merged, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+  renameSync(tmp, configFile)
+}
+
+// ===== Zero-Dependency RFC 6455 WebSocket Client + LAN Yunmo Auto-Discovery =====
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+function defaultYunmoCachePath() {
+  if (process.env.YUNMO_CACHE_FILE) {
+    return resolve(expandHome(process.env.YUNMO_CACHE_FILE))
+  }
+  if (platform() === 'win32') {
+    const root = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+    return join(root, 'yunmo', 'devices.txt')
+  }
+  const root = process.env.XDG_CACHE_HOME || join(homedir(), '.cache')
+  return join(root, 'yunmo', 'devices.txt')
+}
+
+function parseDeviceEndpoint(raw, defaultPort = 8080) {
+  let cleaned = String(raw || '').trim()
+  if (!cleaned) return null
+  cleaned = cleaned.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/.*$/, '')
+  const match = /^([^:\s]+)(?::(\d{1,5}))?$/.exec(cleaned)
+  if (!match) return null
+  const host = match[1]
+  const port = match[2] ? Number(match[2]) : defaultPort
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) return null
+  if (!isPrivateOrLoopbackAddress(host) && !HOSTNAME_PATTERN.test(host)) return null
+  return { host, port }
+}
+
+function readCachedYunmoIps() {
+  try {
+    const raw = readFileSync(defaultYunmoCachePath(), 'utf8')
+    return raw
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => isPrivateOrLoopbackAddress(line))
+  } catch {
+    return []
+  }
+}
+
+function saveCachedYunmoIps(ips) {
+  const unique = [...new Set(ips.filter(ip => isPrivateOrLoopbackAddress(ip) && !isLoopbackAddress(ip)))]
+  if (unique.length === 0) return
+  try {
+    const target = defaultYunmoCachePath()
+    mkdirSync(dirname(target), { recursive: true })
+    const tmp = `${target}.${process.pid}.tmp`
+    writeFileSync(tmp, `${unique.join('\n')}\n`, 'utf8')
+    renameSync(tmp, target)
+  } catch {
+    // Best-effort cache write.
+  }
+}
+
+function readArpNeighborIps() {
+  const ips = new Set()
+  if (platform() === 'linux') {
+    try {
+      const content = readFileSync('/proc/net/arp', 'utf8')
+      for (const line of content.split(/\r?\n/).slice(1)) {
+        const parts = line.trim().split(/\s+/)
+        if (parts.length >= 4 && parts[2] !== '0x0' && isPrivateOrLoopbackAddress(parts[0]) && !isLoopbackAddress(parts[0])) {
+          ips.add(parts[0])
+        }
+      }
+      return [...ips]
+    } catch {
+      // Fall through to arp command.
+    }
+  }
+  return new Promise((resolveIps) => {
+    execFile('arp', ['-a'], { timeout: 1500 }, (err, stdout) => {
+      if (!err && stdout) {
+        const matches = stdout.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || []
+        for (const ip of matches) {
+          if (isPrivateOrLoopbackAddress(ip) && !isLoopbackAddress(ip)) ips.add(ip)
+        }
+      }
+      resolveIps([...ips])
+    })
+  })
+}
+
+function browseMdnsIps(defaultPort = 8080) {
+  return new Promise((resolveIps) => {
+    const ips = new Set()
+    const cmd = platform() === 'darwin' ? 'dns-sd' : 'avahi-browse'
+    const args = platform() === 'darwin' ? ['-B', '_http._tcp', 'local.'] : ['-rtp', '_http._tcp']
+    execFile(cmd, args, { timeout: 1800 }, (_err, stdout) => {
+      if (stdout) {
+        for (const line of stdout.split(/\r?\n/)) {
+          if (platform() !== 'darwin') {
+            const fields = line.split(';')
+            if (fields.length >= 9 && fields[0] === '=') {
+              const serviceName = fields[3] || ''
+              const hostName = fields[6] || ''
+              const address = fields[7] || ''
+              const servicePort = fields[8] || ''
+              if (`${serviceName}${hostName}`.toLowerCase().includes('xiaozhi')
+                && servicePort === String(defaultPort)
+                && isPrivateOrLoopbackAddress(address)) {
+                ips.add(address)
+              }
+            }
+          }
+        }
+      }
+      resolveIps([...ips])
+    })
+  })
+}
+
+function getLocalSubnetScanIps() {
+  const ifaces = networkInterfaces()
+  const candidates = []
+  const seen = new Set()
+  for (const entries of Object.values(ifaces)) {
+    for (const entry of entries || []) {
+      if (!entry || entry.internal || entry.family !== 'IPv4') continue
+      const addr = entry.address
+      if (!isPrivateOrLoopbackAddress(addr) || isLoopbackAddress(addr)) continue
+      // Skip 198.18/15 or CGNAT 100.64/10 often used by VPN TUN interfaces.
+      if (addr.startsWith('100.') || addr.startsWith('169.254.')) continue
+      const octets = addr.split('.').map(Number)
+      if (octets.length !== 4) continue
+      const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`
+      for (let host = 1; host <= 254; host += 1) {
+        if (host === octets[3]) continue
+        const ip = `${prefix}.${host}`
+        if (!seen.has(ip)) {
+          seen.add(ip)
+          candidates.push(ip)
+        }
+      }
+    }
+  }
+  return candidates.slice(0, 512)
+}
+
+function probeYunmoHealth(host, port = 8080, timeoutMs = 600) {
+  return new Promise((resolveProbe) => {
+    let settled = false
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      resolveProbe(val)
+    }
+    const req = httpRequest(
+      { host, port, path: '/', method: 'GET', agent: false, timeout: timeoutMs },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume()
+          finish(null)
+          return
+        }
+        const chunks = []
+        let total = 0
+        res.on('data', (chunk) => {
+          total += chunk.length
+          if (total <= 16384) chunks.push(chunk)
+        })
+        res.on('end', () => {
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            if (data && data.status === 'ok' && typeof data.board === 'string' && data.board) {
+              const hasWsEp = typeof data.remote_agent_ws_endpoint === 'string' && data.remote_agent_ws_endpoint.startsWith('/')
+              const formatted = formatYunmoDisplayName({
+                name: typeof data.name === 'string' ? data.name : '',
+                board: data.board,
+                mac: typeof data.mac === 'string' ? data.mac : '',
+                hostname: typeof data.hostname === 'string' ? data.hostname : (typeof data.mdns === 'string' ? data.mdns : ''),
+              })
+              finish({
+                host,
+                port,
+                ip: typeof data.ip === 'string' && data.ip ? data.ip : host,
+                mac: typeof data.mac === 'string' ? data.mac : '',
+                hostname: typeof data.hostname === 'string' ? data.hostname : '',
+                board: data.board,
+                name: typeof data.name === 'string' && data.name ? data.name : data.board,
+                displayName: formatted.displayName,
+                model: formatted.model,
+                version: typeof data.version === 'string' ? data.version : '',
+                wsSupported: hasWsEp,
+                wsPath: hasWsEp ? data.remote_agent_ws_endpoint : '/ws/agent',
+              })
+              return
+            }
+          } catch {
+            // Not a Yunmo JSON health response.
+          }
+          finish(null)
+        })
+      },
+    )
+    req.on('timeout', () => {
+      req.destroy()
+      finish(null)
+    })
+    req.on('error', () => finish(null))
+    req.end()
+  })
+}
+
+async function probeCandidatesInBatches(endpoints, concurrency = 32, timeoutMs = 550) {
+  const results = []
+  let idx = 0
+  const worker = async () => {
+    while (idx < endpoints.length) {
+      const current = endpoints[idx]
+      idx += 1
+      const info = await probeYunmoHealth(current.host, current.port, timeoutMs)
+      if (info) results.push(info)
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, endpoints.length)) }, () => worker())
+  await Promise.all(workers)
+  return results
+}
+
+async function discoverYunmoDevices(config, allowSubnetScan = true, forceFullScan = false) {
+  const seen = new Set()
+  const collectUnique = (list, host, port = 8080) => {
+    const key = `${host}:${port}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      list.push({ host, port })
+    }
+  }
+
+  // 1. Explicit configured endpoints (always honored first; supports localhost mock servers in tests).
+  const explicitEndpoints = []
+  for (const raw of config.wsDevices || []) {
+    const parsed = parseDeviceEndpoint(raw, 8080)
+    if (parsed) collectUnique(explicitEndpoints, parsed.host, parsed.port)
+  }
+  if (explicitEndpoints.length > 0) {
+    return probeCandidatesInBatches(explicitEndpoints, 8, 1200)
+  }
+
+  // 2. Fast tier (< 200ms): manual hosts + cache + OS ARP neighbor table.
+  const fastEndpoints = []
+  for (const raw of config.wsManualHosts || []) {
+    const parsed = parseDeviceEndpoint(raw, 8080)
+    if (parsed) collectUnique(fastEndpoints, parsed.host, parsed.port)
+  }
+  for (const ip of readCachedYunmoIps()) {
+    collectUnique(fastEndpoints, ip, 8080)
+  }
+  const arpIps = await Promise.resolve(readArpNeighborIps())
+  for (const ip of arpIps) {
+    collectUnique(fastEndpoints, ip, 8080)
+  }
+
+  const found = fastEndpoints.length > 0
+    ? await probeCandidatesInBatches(fastEndpoints, 24, 1500)
+    : []
+
+  // 3. mDNS browse + bounded xiaozhi.local lookup (when fast tier found nothing, or user requested a full scan).
+  if (found.length === 0 || forceFullScan) {
+    const mdnsEndpoints = []
+    const [mdnsIps, fallbackRes] = await Promise.all([
+      browseMdnsIps(8080),
+      Promise.race([
+        dnsLookup('xiaozhi.local', { family: 4 }).catch(() => null),
+        new Promise(resolveTimeout => setTimeout(() => resolveTimeout(null), 800)),
+      ]),
+    ])
+    for (const ip of mdnsIps) collectUnique(mdnsEndpoints, ip, 8080)
+    if (fallbackRes && isPrivateOrLoopbackAddress(fallbackRes.address)) {
+      collectUnique(mdnsEndpoints, fallbackRes.address, 8080)
+    }
+    if (mdnsEndpoints.length > 0) {
+      found.push(...await probeCandidatesInBatches(mdnsEndpoints, 16, 650))
+    }
+  }
+
+  // 4. Bounded /24 LAN scan when nothing found yet OR user explicitly clicked "Scan Yunmo".
+  if ((found.length === 0 || forceFullScan) && allowSubnetScan && config.wsScanLan) {
+    const scanEndpoints = []
+    for (const ip of getLocalSubnetScanIps()) {
+      collectUnique(scanEndpoints, ip, 8080)
+    }
+    if (scanEndpoints.length > 0) {
+      found.push(...await probeCandidatesInBatches(scanEndpoints, 48, 450))
+    }
+  }
+
+  // Deduplicate by MAC (fallback host:port)
+  const dedup = new Map()
+  for (const dev of found) {
+    const id = dev.mac ? dev.mac.toLowerCase() : `${dev.host}:${dev.port}`
+    if (!dedup.has(id)) dedup.set(id, dev)
+  }
+  const devices = [...dedup.values()]
+  if (devices.length > 0) {
+    saveCachedYunmoIps(devices.map(d => d.host))
+  }
+  return devices
+}
+
+function encodeClientWsFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || '', 'utf8')
+  const len = payload.length
+  const mask = randomBytes(4)
+  let header
+  if (len < 126) {
+    header = Buffer.alloc(6)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | len
+    mask.copy(header, 2)
+  } else if (len < 65536) {
+    header = Buffer.alloc(8)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | 126
+    header.writeUInt16BE(len, 2)
+    mask.copy(header, 4)
+  } else {
+    header = Buffer.alloc(14)
+    header[0] = 0x80 | (opcode & 0x0f)
+    header[1] = 0x80 | 127
+    header.writeBigUInt64BE(BigInt(len), 2)
+    mask.copy(header, 10)
+  }
+  const masked = Buffer.allocUnsafe(len)
+  for (let i = 0; i < len; i += 1) {
+    masked[i] = payload[i] ^ mask[i & 3]
+  }
+  return Buffer.concat([header, masked])
+}
+
+function connectRawWebSocket({ host, port, path = '/ws/agent', connectTimeoutMs = 4000, onMessage, onClose }) {
+  return new Promise((resolveConn, rejectConn) => {
+    const socket = createConnection({ host, port })
+    socket.setNoDelay(true)
+
+    const wsKey = randomBytes(16).toString('base64')
+    const expectedAccept = createHash('sha1').update(wsKey + WS_GUID).digest('base64')
+    let upgraded = false
+    let closed = false
+    let rxBuf = Buffer.alloc(0)
+    let textChunks = []
+
+    const timer = setTimeout(() => {
+      if (!upgraded) {
+        socket.destroy()
+        rejectConn(new Error('websocket handshake timeout'))
+      }
+    }, connectTimeoutMs)
+
+    const emitClose = (reason) => {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      if (!upgraded) {
+        rejectConn(new Error(reason || 'connection closed before upgrade'))
+        return
+      }
+      if (typeof onClose === 'function') onClose(reason)
+    }
+
+    const client = {
+      sendText(text) {
+        if (closed || !upgraded || socket.destroyed) return false
+        try {
+          socket.write(encodeClientWsFrame(0x1, Buffer.from(text, 'utf8')))
+          return true
+        } catch {
+          return false
+        }
+      },
+      sendPong(data) {
+        if (closed || !upgraded || socket.destroyed) return false
+        try {
+          socket.write(encodeClientWsFrame(0xA, data))
+          return true
+        } catch {
+          return false
+        }
+      },
+      close() {
+        if (closed) return
+        if (upgraded && !socket.destroyed) {
+          try {
+            socket.write(encodeClientWsFrame(0x8, Buffer.alloc(0)))
+          } catch {
+            // Ignore write errors during close.
+          }
+        }
+        socket.destroy()
+        emitClose('local close')
+      },
+    }
+
+    const drainFrames = () => {
+      while (rxBuf.length >= 2) {
+        const b0 = rxBuf[0]
+        const b1 = rxBuf[1]
+        const fin = (b0 & 0x80) !== 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let payloadLen = b1 & 0x7f
+        let offset = 2
+        if (payloadLen === 126) {
+          if (rxBuf.length < 4) return
+          payloadLen = rxBuf.readUInt16BE(2)
+          offset = 4
+        } else if (payloadLen === 127) {
+          if (rxBuf.length < 10) return
+          const bigLen = rxBuf.readBigUInt64BE(2)
+          if (bigLen > 1048576n) {
+            socket.destroy()
+            return
+          }
+          payloadLen = Number(bigLen)
+          offset = 10
+        }
+        const maskBytes = masked ? 4 : 0
+        if (rxBuf.length < offset + maskBytes + payloadLen) return
+
+        let payload = rxBuf.subarray(offset + maskBytes, offset + maskBytes + payloadLen)
+        if (masked) {
+          const maskKey = rxBuf.subarray(offset, offset + 4)
+          const unmasked = Buffer.allocUnsafe(payloadLen)
+          for (let i = 0; i < payloadLen; i += 1) {
+            unmasked[i] = payload[i] ^ maskKey[i & 3]
+          }
+          payload = unmasked
+        } else {
+          payload = Buffer.from(payload)
+        }
+        rxBuf = rxBuf.subarray(offset + maskBytes + payloadLen)
+
+        if (opcode === 0x8) {
+          client.close()
+          return
+        }
+        if (opcode === 0x9) {
+          client.sendPong(payload)
+          continue
+        }
+        if (opcode === 0xA) {
+          continue
+        }
+        if (opcode === 0x1 || opcode === 0x0) {
+          textChunks.push(payload)
+          if (fin) {
+            const fullText = Buffer.concat(textChunks).toString('utf8')
+            textChunks = []
+            if (typeof onMessage === 'function') onMessage(fullText)
+          }
+        }
+      }
+    }
+
+    socket.on('connect', () => {
+      const reqLines = [
+        `GET ${path} HTTP/1.1`,
+        `Host: ${host}:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+        '',
+        '',
+      ]
+      socket.write(reqLines.join('\r\n'))
+    })
+
+    socket.on('data', (chunk) => {
+      rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk)
+      if (!upgraded) {
+        const hdrEnd = rxBuf.indexOf('\r\n\r\n')
+        if (hdrEnd === -1) {
+          if (rxBuf.length > 8192) {
+            socket.destroy()
+            emitClose('handshake header too large')
+          }
+          return
+        }
+        const headerText = rxBuf.subarray(0, hdrEnd).toString('latin1')
+        rxBuf = rxBuf.subarray(hdrEnd + 4)
+        const lines = headerText.split('\r\n')
+        const statusLine = lines[0] || ''
+        if (!/^HTTP\/1\.1\s+101\b/i.test(statusLine)) {
+          socket.destroy()
+          emitClose(`unexpected WS status: ${statusLine}`)
+          return
+        }
+        let acceptVal = ''
+        for (const line of lines.slice(1)) {
+          const colon = line.indexOf(':')
+          if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === 'sec-websocket-accept') {
+            acceptVal = line.slice(colon + 1).trim()
+          }
+        }
+        if (acceptVal !== expectedAccept) {
+          socket.destroy()
+          emitClose('invalid Sec-WebSocket-Accept')
+          return
+        }
+        upgraded = true
+        clearTimeout(timer)
+        resolveConn(client)
+      }
+      drainFrames()
+    })
+
+    socket.on('error', (err) => emitClose(err?.message || 'socket error'))
+    socket.on('close', () => emitClose('socket closed'))
+  })
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -713,7 +1310,165 @@ export function apply(ctx, rawConfig = {}) {
   }
   const controller = new AbortController()
   const activeJobs = new Set()
+  const discoveredDevices = new Map() // key -> { key, host, port, ip, mac, name, version, wsPath, wsSupported, lastSeenAt }
+  const wsConnections = new Map() // key -> { key, host, port, name, mac, connected, connectedAt, client, pingTimer, pongDeadline, reconnectTimer, backoffMs, disposed }
+  let selectionMode = config.wsSelectionMode // 'auto' | 'selected'
+  const selectedIds = new Set(config.wsSelectedDevices)
+  const manualHosts = [...config.wsManualHosts]
+  let lastScanAt = null
+  const clientId = `dsh-${randomUUID().slice(0, 8)}`
   let closing = false
+
+  const isDeviceAllowed = (dev) => {
+    if (!config.wsAutoConnect) return false
+    if (selectionMode === 'auto') return true
+    const key = dev.key.toLowerCase()
+    const host = String(dev.host || '').toLowerCase()
+    const hostPort = `${host}:${dev.port}`
+    return selectedIds.has(key) || selectedIds.has(host) || selectedIds.has(hostPort)
+  }
+
+  const persistSelectionConfig = () => {
+    config.wsSelectionMode = selectionMode
+    config.wsSelectedDevices = [...selectedIds]
+    config.wsManualHosts = [...manualHosts]
+    try {
+      saveConfigPatch(config.configFile, {
+        wsAutoConnect: config.wsAutoConnect,
+        wsSelectionMode: selectionMode,
+        wsSelectedDevices: [...selectedIds],
+        wsManualHosts: [...manualHosts],
+      })
+    } catch (error) {
+      ctx.logger.warn(`yunmo-a2a: failed to persist device selection: ${String(error)}`)
+    }
+  }
+
+  const enrichPayloadDevice = (payload, wsEntry = null) => {
+    let matched = null
+    if (wsEntry) {
+      matched = discoveredDevices.get(wsEntry.key) || null
+    }
+    if (!matched && payload.deviceIp) {
+      for (const dev of discoveredDevices.values()) {
+        if (dev.host === payload.deviceIp || dev.ip === payload.deviceIp) {
+          matched = dev
+          break
+        }
+      }
+    }
+    if (matched) {
+      const formatted = formatYunmoDisplayName({
+        name: payload.deviceName && payload.deviceName !== matched.board ? payload.deviceName : matched.name,
+        board: matched.board || matched.model,
+        mac: matched.mac,
+        hostname: matched.hostname,
+      })
+      return {
+        ...payload,
+        deviceDisplayName: formatted.displayName,
+        deviceModel: formatted.model,
+      }
+    }
+    const formatted = formatYunmoDisplayName({
+      name: payload.deviceName,
+      board: payload.deviceName === 'Yunmo_x1' ? 'Yunmo_x1' : '',
+      mac: wsEntry?.mac || '',
+    })
+    return {
+      ...payload,
+      deviceDisplayName: formatted.displayName,
+      deviceModel: formatted.model,
+    }
+  }
+
+  const buildDevicesSnapshot = () => {
+    const devices = []
+    for (const dev of discoveredDevices.values()) {
+      const ws = wsConnections.get(dev.key)
+      const formatted = formatYunmoDisplayName({
+        name: (ws && ws.rawName) || dev.name,
+        board: dev.board || dev.model,
+        mac: dev.mac,
+        hostname: dev.hostname,
+      })
+      devices.push({
+        id: dev.key,
+        name: formatted.displayName,
+        display_name: formatted.displayName,
+        model: formatted.model,
+        ip: dev.host,
+        port: dev.port,
+        mac: dev.mac || null,
+        version: dev.version || '',
+        ws_supported: Boolean(dev.wsSupported),
+        selected: isDeviceAllowed(dev),
+        explicitly_selected: selectedIds.has(dev.key.toLowerCase()),
+        connected: Boolean(ws && ws.connected),
+        connecting: Boolean(ws && ws.connecting),
+        connected_at: ws ? ws.connectedAt : null,
+        last_seen_at: dev.lastSeenAt,
+      })
+    }
+    devices.sort((a, b) => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1
+      return String(a.ip).localeCompare(String(b.ip))
+    })
+    return {
+      mode: selectionMode,
+      ws_auto_connect: config.wsAutoConnect,
+      selected: [...selectedIds],
+      manual_hosts: [...manualHosts],
+      scanning: discovering,
+      last_scan_at: lastScanAt,
+      connected_count: devices.filter(d => d.connected).length,
+      devices,
+    }
+  }
+
+  const enqueueA2aJob = (payload, wsEntry = null) => {
+    const enriched = enrichPayloadDevice(payload, wsEntry)
+    const jobId = `yunmo-${randomUUID().slice(0, 8)}`
+    state.acceptedTotal += 1
+    state.lastDeviceIp = enriched.deviceIp || null
+    state.lastJobId = jobId
+    state.lastJobAt = new Date().toISOString()
+
+    const jobPromise = state.queue
+      .then(() => dispatchA2aTask(ctx, config, state, jobId, enriched, controller.signal))
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          ctx.logger.warn(`yunmo-a2a: job=${jobId} failed: ${error?.stack || String(error)}`)
+        }
+      })
+      .finally(() => {
+        activeJobs.delete(jobPromise)
+      })
+    state.queue = jobPromise
+    activeJobs.add(jobPromise)
+    return jobId
+  }
+
+  const getWsBridgeSnapshot = () => {
+    const devices = []
+    let connectedCount = 0
+    for (const entry of wsConnections.values()) {
+      if (entry.connected) connectedCount += 1
+      devices.push({
+        ip: entry.host,
+        port: entry.port,
+        name: entry.name,
+        mac: entry.mac || null,
+        connected: entry.connected,
+        connected_at: entry.connectedAt,
+      })
+    }
+    return {
+      enabled: config.wsAutoConnect,
+      connected_count: connectedCount,
+      devices,
+    }
+  }
 
   const handleHealth = (request, response) => {
     const remoteAddr = normalizeRemoteAddress(request.socket?.remoteAddress)
@@ -748,6 +1503,7 @@ export function apply(ctx, rawConfig = {}) {
         last_job_id: state.lastJobId,
         last_job_at: state.lastJobAt,
       },
+      ws_bridge: getWsBridgeSnapshot(),
       capabilities: ['research', 'coding', 'epaper_layout', 'pixel_art'],
     }
     if (request.method === 'HEAD') {
@@ -783,25 +1539,7 @@ export function apply(ctx, rawConfig = {}) {
 
       const rawBody = await readBoundedUtf8Body(request, config.maxBodyBytes)
       const payload = parseTaskPayload(rawBody, request)
-      const jobId = `yunmo-${randomUUID().slice(0, 8)}`
-
-      state.acceptedTotal += 1
-      state.lastDeviceIp = payload.deviceIp || null
-      state.lastJobId = jobId
-      state.lastJobAt = new Date().toISOString()
-
-      const jobPromise = state.queue
-        .then(() => dispatchA2aTask(ctx, config, state, jobId, payload, controller.signal))
-        .catch((error) => {
-          if (!controller.signal.aborted) {
-            ctx.logger.warn(`yunmo-a2a: job=${jobId} failed: ${error?.stack || String(error)}`)
-          }
-        })
-        .finally(() => {
-          activeJobs.delete(jobPromise)
-        })
-      state.queue = jobPromise
-      activeJobs.add(jobPromise)
+      const jobId = enqueueA2aJob(payload)
 
       sendJson(response, 202, {
         status: 'accepted',
@@ -820,6 +1558,446 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  const handleWsIncomingMessage = (entry, rawText) => {
+    let msg
+    try {
+      msg = JSON.parse(rawText)
+    } catch {
+      return
+    }
+    if (!msg || typeof msg !== 'object') return
+
+    if (msg.type === 'pong') {
+      entry.pongDeadline = 0
+      return
+    }
+    if (msg.type === 'welcome') {
+      if (typeof msg.device_name === 'string' && msg.device_name) entry.rawName = msg.device_name
+      if (typeof msg.mac === 'string' && msg.mac) entry.mac = msg.mac
+      const dev = discoveredDevices.get(entry.key)
+      const formatted = formatYunmoDisplayName({
+        name: entry.rawName || (dev && dev.name) || entry.name,
+        board: (dev && dev.board) || 'Yunmo_x1',
+        mac: entry.mac || (dev && dev.mac) || '',
+        hostname: (dev && dev.hostname) || '',
+      })
+      entry.name = formatted.displayName
+      return
+    }
+    if (msg.type === 'task') {
+      const requestId = typeof msg.request_id === 'string' ? msg.request_id : ''
+      const sendAck = (ok, extra = {}) => {
+        if (!entry.client) return
+        entry.client.sendText(JSON.stringify({ type: 'task_ack', request_id: requestId, ok, ...extra }))
+      }
+      if (closing || controller.signal.aborted) {
+        sendAck(false, { error: 'a2a ingress is shutting down' })
+        return
+      }
+      const rate = limiter.consume()
+      if (!rate.allowed) {
+        sendAck(false, { error: `小帮手请求过于频繁（上限 ${config.rateLimitPerMinute} 次/分钟）` })
+        return
+      }
+      try {
+        const normalized = {
+          ...msg,
+          device_ip: typeof msg.device_ip === 'string' && msg.device_ip.trim() ? msg.device_ip : entry.host,
+          device_port: Number.isSafeInteger(msg.device_port) ? msg.device_port : entry.port,
+          device_name: typeof msg.device_name === 'string' && msg.device_name.trim() ? msg.device_name : (entry.rawName || entry.name),
+        }
+        const payload = parseTaskPayload(JSON.stringify(normalized), { socket: { remoteAddress: entry.host } })
+        const jobId = enqueueA2aJob(payload, entry)
+        sendAck(true, {
+          job_id: jobId,
+          target_page: payload.targetPage,
+          switch_page: payload.switchPage,
+          session_mode: payload.newSession ? 'new' : config.sessionMode,
+        })
+      } catch (error) {
+        sendAck(false, { error: error instanceof HttpError ? error.message : String(error) })
+      }
+    }
+  }
+
+  const disconnectWsEntry = (entry) => {
+    if (!entry) return
+    entry.disposed = true
+    if (entry.pingTimer) {
+      clearInterval(entry.pingTimer)
+      entry.pingTimer = null
+    }
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer)
+      entry.reconnectTimer = null
+    }
+    if (entry.client) {
+      entry.client.close()
+      entry.client = null
+    }
+    entry.connected = false
+    entry.connecting = false
+  }
+
+  const connectWsDevice = async (entry) => {
+    if (closing || controller.signal.aborted || entry.disposed || entry.connecting || entry.connected) return
+    entry.connecting = true
+    try {
+      const wsClient = await connectRawWebSocket({
+        host: entry.host,
+        port: entry.port,
+        path: entry.wsPath || '/ws/agent',
+        connectTimeoutMs: 4000,
+        onMessage: (text) => handleWsIncomingMessage(entry, text),
+        onClose: (reason) => {
+          const wasConnected = entry.connected
+          entry.connected = false
+          entry.client = null
+          entry.pongDeadline = 0
+          if (entry.pingTimer) {
+            clearInterval(entry.pingTimer)
+            entry.pingTimer = null
+          }
+          if (wasConnected && !closing) {
+            ctx.logger.info(`yunmo-a2a: WS disconnected from ${entry.name} (${entry.host}:${entry.port}): ${reason}`)
+          }
+          if (!closing && !controller.signal.aborted && !entry.disposed && wsConnections.get(entry.key) === entry) {
+            const delay = entry.backoffMs
+            entry.backoffMs = Math.min(15000, Math.round(entry.backoffMs * 1.6))
+            entry.reconnectTimer = setTimeout(() => {
+              entry.reconnectTimer = null
+              void connectWsDevice(entry)
+            }, delay)
+          }
+        },
+      })
+
+      if (closing || controller.signal.aborted || entry.disposed || wsConnections.get(entry.key) !== entry) {
+        wsClient.close()
+        return
+      }
+
+      entry.client = wsClient
+      entry.connected = true
+      entry.connectedAt = new Date().toISOString()
+      entry.backoffMs = 2000
+      entry.pongDeadline = 0
+
+      wsClient.sendText(JSON.stringify({
+        type: 'hello',
+        protocol: 'yunmo-a2a/ws-v1',
+        name: 'DeepSeek Harness (Yunmo A2A)',
+        client_id: clientId,
+      }))
+      ctx.logger.info(`yunmo-a2a: WS connected to ${entry.name} (${entry.host}:${entry.port}${entry.wsPath || '/ws/agent'})`)
+
+      entry.pingTimer = setInterval(() => {
+        if (!entry.connected || !entry.client || entry.disposed) return
+        const now = Date.now()
+        if (entry.pongDeadline && now > entry.pongDeadline) {
+          ctx.logger.warn(`yunmo-a2a: WS heartbeat timeout for ${entry.host}:${entry.port}, reconnecting`)
+          entry.client.close()
+          return
+        }
+        entry.pongDeadline = now + 8000
+        entry.client.sendText('{"type":"ping"}')
+      }, config.wsPingIntervalMs)
+    } catch {
+      if (!closing && !controller.signal.aborted && !entry.disposed && wsConnections.get(entry.key) === entry) {
+        const delay = entry.backoffMs
+        entry.backoffMs = Math.min(15000, Math.round(entry.backoffMs * 1.6))
+        entry.reconnectTimer = setTimeout(() => {
+          entry.reconnectTimer = null
+          void connectWsDevice(entry)
+        }, delay)
+      }
+    } finally {
+      entry.connecting = false
+    }
+  }
+
+  const reconcileWsConnections = () => {
+    // 1. Disconnect any currently active WS device that is no longer selected/allowed.
+    for (const [key, entry] of [...wsConnections.entries()]) {
+      const dev = discoveredDevices.get(key) || { key, host: entry.host, port: entry.port }
+      if (!isDeviceAllowed(dev)) {
+        wsConnections.delete(key)
+        disconnectWsEntry(entry)
+      }
+    }
+    // 2. Connect every discovered device that is allowed.
+    for (const dev of discoveredDevices.values()) {
+      if (!isDeviceAllowed(dev)) continue
+      let entry = wsConnections.get(dev.key)
+      if (!entry) {
+        entry = {
+          key: dev.key,
+          host: dev.host,
+          port: dev.port,
+          wsPath: dev.wsPath || '/ws/agent',
+          name: dev.name || 'Yunmo_x1',
+          mac: dev.mac || '',
+          connected: false,
+          connecting: false,
+          connectedAt: null,
+          client: null,
+          pingTimer: null,
+          pongDeadline: 0,
+          reconnectTimer: null,
+          backoffMs: 2000,
+          disposed: false,
+        }
+        wsConnections.set(dev.key, entry)
+        void connectWsDevice(entry)
+      } else if (entry.host !== dev.host || entry.port !== dev.port) {
+        // Device changed IP via DHCP: migrate connection seamlessly!
+        entry.host = dev.host
+        entry.port = dev.port
+        entry.wsPath = dev.wsPath || '/ws/agent'
+        if (entry.client) {
+          entry.client.close()
+        } else {
+          void connectWsDevice(entry)
+        }
+      } else if (!entry.connected && !entry.connecting && !entry.reconnectTimer) {
+        void connectWsDevice(entry)
+      }
+    }
+  }
+
+  let discovering = false
+  let activeDiscoveryPromise = null
+  let activeDiscoveryIsFull = false
+  const runDiscoverySweep = async (allowSubnetScan, forceFullScan = false) => {
+    if (closing || controller.signal.aborted) return []
+    if (!config.wsAutoConnect && !forceFullScan) return []
+    if (discovering && activeDiscoveryPromise) {
+      if (!forceFullScan || activeDiscoveryIsFull) {
+        return activeDiscoveryPromise
+      }
+      await activeDiscoveryPromise
+    }
+    discovering = true
+    activeDiscoveryIsFull = forceFullScan
+    activeDiscoveryPromise = (async () => {
+      try {
+        config.wsManualHosts = [...manualHosts]
+        const devices = await discoverYunmoDevices(config, allowSubnetScan, forceFullScan)
+        const nowIso = new Date().toISOString()
+        lastScanAt = nowIso
+        for (const dev of devices) {
+          const key = (dev.mac ? dev.mac : `${dev.host}:${dev.port}`).toLowerCase()
+          discoveredDevices.set(key, {
+            key,
+            host: dev.host,
+            port: dev.port,
+            ip: dev.ip || dev.host,
+            mac: dev.mac || '',
+            hostname: dev.hostname || '',
+            board: dev.board || dev.model || 'Yunmo_x1',
+            name: dev.name || dev.board || 'Yunmo_x1',
+            displayName: dev.displayName || dev.name || 'Yunmo_x1',
+            model: dev.model || dev.board || 'Yunmo_x1',
+            version: dev.version || '',
+            wsPath: dev.wsPath || '/ws/agent',
+            wsSupported: Boolean(dev.wsSupported),
+            lastSeenAt: nowIso,
+          })
+        }
+        reconcileWsConnections()
+        return devices
+      } catch (error) {
+        if (!closing) {
+          ctx.logger.warn(`yunmo-a2a: discovery sweep error: ${String(error)}`)
+        }
+        return []
+      } finally {
+        discovering = false
+        activeDiscoveryIsFull = false
+        activeDiscoveryPromise = null
+      }
+    })()
+    return activeDiscoveryPromise
+  }
+
+  const waitBriefConnect = async (ms = 650) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      const anyConnecting = [...wsConnections.values()].some(e => e.connecting && !e.connected)
+      if (!anyConnecting) break
+      await new Promise(r => setTimeout(r, 60))
+    }
+  }
+
+  const handleDevicesGet = (_request, response) => {
+    sendJson(response, 200, buildDevicesSnapshot())
+  }
+
+  const handleDevicesScan = async (request, response) => {
+    try {
+      let extraHost = ''
+      if (request.method === 'POST') {
+        const contentLen = Number(request.headers['content-length'] || 0)
+        if (contentLen > 0) {
+          const raw = await readBoundedUtf8Body(request, 8192)
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed.host === 'string') {
+            extraHost = parsed.host.trim()
+          }
+        }
+      }
+      if (extraHost) {
+        const ep = parseDeviceEndpoint(extraHost, 8080)
+        if (!ep) {
+          sendJson(response, 400, { error: '请输入有效的局域网 IP 或主机名（如 192.168.1.2）' })
+          return
+        }
+        const probed = await probeYunmoHealth(ep.host, ep.port, 1800)
+        if (!probed) {
+          sendJson(response, 404, { error: `未在 ${ep.host}:${ep.port} 检测到云墨设备，请确认设备已开机且在同一局域网` })
+          return
+        }
+        const canonical = ep.port === 8080 ? ep.host : `${ep.host}:${ep.port}`
+        if (!manualHosts.includes(canonical)) {
+          manualHosts.push(canonical)
+          persistSelectionConfig()
+        }
+        const key = (probed.mac ? probed.mac : `${probed.host}:${probed.port}`).toLowerCase()
+        discoveredDevices.set(key, {
+          key,
+          host: probed.host,
+          port: probed.port,
+          ip: probed.ip || probed.host,
+          mac: probed.mac || '',
+          hostname: probed.hostname || '',
+          board: probed.board || probed.model || 'Yunmo_x1',
+          name: probed.name || probed.board || 'Yunmo_x1',
+          displayName: probed.displayName || probed.name || 'Yunmo_x1',
+          model: probed.model || probed.board || 'Yunmo_x1',
+          version: probed.version || '',
+          wsPath: probed.wsPath || '/ws/agent',
+          wsSupported: Boolean(probed.wsSupported),
+          lastSeenAt: new Date().toISOString(),
+        })
+        if (selectionMode === 'selected') {
+          selectedIds.add(key)
+          persistSelectionConfig()
+        }
+        reconcileWsConnections()
+        await waitBriefConnect(700)
+        sendJson(response, 200, buildDevicesSnapshot())
+        return
+      }
+
+      await runDiscoverySweep(true, true)
+      await waitBriefConnect(700)
+      sendJson(response, 200, buildDevicesSnapshot())
+    } catch (error) {
+      if (error instanceof HttpError) {
+        sendJson(response, error.status, { error: error.message })
+        return
+      }
+      sendJson(response, 400, { error: String(error?.message || error) })
+    }
+  }
+
+  const handleDevicesSelection = async (request, response) => {
+    try {
+      if (request.method !== 'POST') {
+        response.setHeader('allow', 'POST')
+        sendJson(response, 405, { error: 'method not allowed' })
+        return
+      }
+      const raw = await readBoundedUtf8Body(request, 16384)
+      const body = JSON.parse(raw)
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(response, 400, { error: 'invalid JSON object' })
+        return
+      }
+
+      if (body.mode === 'auto' || body.mode === 'selected') {
+        selectionMode = body.mode
+      }
+      if (Array.isArray(body.selected)) {
+        selectedIds.clear()
+        for (const item of body.selected) {
+          const norm = String(item || '').trim().toLowerCase()
+          if (norm) selectedIds.add(norm)
+        }
+      }
+      if (body.toggle && typeof body.toggle === 'object') {
+        const targetId = String(body.toggle.id || '').trim().toLowerCase()
+        const enabled = Boolean(body.toggle.enabled)
+        if (!targetId) {
+          sendJson(response, 400, { error: 'toggle.id is required' })
+          return
+        }
+        // Switching from auto -> per-device toggle snapshots all currently discovered devices first
+        // so unchecking 1 device keeps the other discovered devices enabled as expected.
+        if (selectionMode === 'auto') {
+          selectionMode = 'selected'
+          selectedIds.clear()
+          for (const key of discoveredDevices.keys()) {
+            selectedIds.add(key.toLowerCase())
+          }
+        }
+        if (enabled) {
+          selectedIds.add(targetId)
+        } else {
+          selectedIds.delete(targetId)
+        }
+      }
+      if (typeof body.remove_host === 'string' && body.remove_host.trim()) {
+        const target = body.remove_host.trim()
+        const idx = manualHosts.indexOf(target)
+        if (idx >= 0) manualHosts.splice(idx, 1)
+      }
+
+      persistSelectionConfig()
+      reconcileWsConnections()
+      await waitBriefConnect(700)
+      sendJson(response, 200, buildDevicesSnapshot())
+    } catch (error) {
+      if (error instanceof HttpError) {
+        sendJson(response, error.status, { error: error.message })
+        return
+      }
+      sendJson(response, 400, { error: String(error?.message || error) })
+    }
+  }
+
+  // Register same-origin owner-authenticated routes on DSH webServer when present
+  // so DSH's Plugins UI (`client.js`) can scan & toggle Yunmo devices directly.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (webCtx) => {
+      const guardOwner = (handler) => async (req, res, peer) => {
+        if (peer?.principal?.kind !== 'owner') {
+          sendJson(res, 403, { error: 'owner access required' })
+          return
+        }
+        await handler(req, res)
+      }
+      webCtx.effect(() => webCtx.webServer.register({
+        kind: 'exact',
+        auth: 'required',
+        path: '/yunmo-a2a/devices',
+        handler: guardOwner(handleDevicesGet),
+      }), 'yunmo-a2a: GET /yunmo-a2a/devices')
+      webCtx.effect(() => webCtx.webServer.register({
+        kind: 'exact',
+        auth: 'required',
+        path: '/yunmo-a2a/scan',
+        handler: guardOwner(handleDevicesScan),
+      }), 'yunmo-a2a: POST /yunmo-a2a/scan')
+      webCtx.effect(() => webCtx.webServer.register({
+        kind: 'exact',
+        auth: 'required',
+        path: '/yunmo-a2a/selection',
+        handler: guardOwner(handleDevicesSelection),
+      }), 'yunmo-a2a: POST /yunmo-a2a/selection')
+    })
+  }
+
   ctx.effect(() => {
     let listening = false
     const server = createServer((request, response) => {
@@ -833,6 +2011,23 @@ export function apply(ctx, rawConfig = {}) {
       const pathname = reqUrl.pathname
       if (pathname === '/' || pathname === '/a2a/health' || pathname === '/.well-known/agent.json') {
         handleHealth(request, response)
+        return
+      }
+      if (pathname === '/a2a/devices' || pathname === '/a2a/scan' || pathname === '/a2a/selection') {
+        const remoteAddr = normalizeRemoteAddress(request.socket?.remoteAddress)
+        if (!isLoopbackAddress(remoteAddr)) {
+          sendJson(response, 403, { error: 'loopback only' })
+          return
+        }
+        if (pathname === '/a2a/devices') {
+          handleDevicesGet(request, response)
+          return
+        }
+        if (pathname === '/a2a/scan') {
+          void handleDevicesScan(request, response)
+          return
+        }
+        void handleDevicesSelection(request, response)
         return
       }
       if (pathname === config.path) {
@@ -856,14 +2051,33 @@ export function apply(ctx, rawConfig = {}) {
       listening = true
       ctx.logger.info(
         `yunmo-a2a: listening on http://${config.host}:${config.port}${config.path} `
-        + `(token=${config.token ? 'enabled' : 'loopback-only'}, rate=${config.rateLimitPerMinute}/min, `
-        + `sessionMode=${config.sessionMode}, defaultPermission=${config.defaultPermissionPreset})`,
+        + `(wsAutoConnect=${config.wsAutoConnect ? 'enabled' : 'disabled'}, token=${config.token ? 'enabled' : 'loopback-only'}, `
+        + `rate=${config.rateLimitPerMinute}/min, sessionMode=${config.sessionMode}, defaultPermission=${config.defaultPermissionPreset})`,
       )
     })
+
+    let discoverTimer = null
+    if (config.wsAutoConnect) {
+      void runDiscoverySweep(true)
+      discoverTimer = setInterval(() => {
+        const hasConnected = [...wsConnections.values()].some(e => e.connected)
+        void runDiscoverySweep(!hasConnected)
+      }, config.wsDiscoverIntervalMs)
+    }
 
     return async () => {
       closing = true
       controller.abort(new Error('yunmo-a2a-ingress disposed'))
+      if (discoverTimer) {
+        clearInterval(discoverTimer)
+        discoverTimer = null
+      }
+      for (const entry of wsConnections.values()) {
+        if (entry.pingTimer) clearInterval(entry.pingTimer)
+        if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer)
+        if (entry.client) entry.client.close()
+      }
+      wsConnections.clear()
       if (listening) {
         await new Promise((resolveClose) => {
           server.close(() => resolveClose())
@@ -881,7 +2095,7 @@ export function apply(ctx, rawConfig = {}) {
       while (activeJobs.size > 0) {
         await Promise.allSettled([...activeJobs])
       }
-      ctx.logger.info('yunmo-a2a: HTTP listener stopped.')
+      ctx.logger.info('yunmo-a2a: HTTP listener and WS bridge stopped.')
     }
   }, `yunmo-a2a-ingress:${config.host}:${config.port}`)
 }

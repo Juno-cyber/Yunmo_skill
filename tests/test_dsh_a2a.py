@@ -5,12 +5,15 @@ try:
 except ImportError:  # Python < 3.14
     zstd = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -181,6 +184,7 @@ class DshA2aSetupTests(unittest.TestCase):
             env = os.environ.copy()
             env["DSH_HOME"] = str(dsh_home)
             env["DSH_TELEMETRY_DISABLED"] = "1"
+            env["YUNMO_A2A_WS_AUTO_CONNECT"] = "0"
             # Notice: plain `dsh web --no-open --port 0` with NO `--patch` argument!
             proc = subprocess.Popen(
                 ["pnpm", "--dir", str(DSH_REPO), "dsh", "web", "--no-open", "--port", "0"],
@@ -306,6 +310,253 @@ class DshA2aSetupTests(unittest.TestCase):
                     proc.wait(timeout=5)
                 if proc.stdout:
                     proc.stdout.close()
+
+    @unittest.skipUnless(DSH_REPO.is_dir(), "local deepseek-harness repo not present")
+    def test_ws_auto_connect_and_task_dispatch_end_to_end(self):
+        """Boot plain DSH with wsAutoConnect pointed at a mock Yunmo /ws/agent server and verify task dispatch."""
+        ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        received_hello = []
+        received_acks = []
+        ws_ready = threading.Event()
+        ws_sock_holder = []
+
+        def recv_exact(conn: socket.socket, n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("socket closed")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def read_ws_frame(conn: socket.socket):
+            hdr = recv_exact(conn, 2)
+            opcode = hdr[0] & 0x0F
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", recv_exact(conn, 2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", recv_exact(conn, 8))[0]
+            mask = recv_exact(conn, 4) if masked else b""
+            data = bytearray(recv_exact(conn, length))
+            if masked:
+                for i in range(length):
+                    data[i] ^= mask[i & 3]
+            return opcode, bytes(data)
+
+        def send_ws_text(conn: socket.socket, text: str):
+            payload = text.encode("utf-8")
+            n = len(payload)
+            if n < 126:
+                hdr = bytes([0x81, n])
+            else:
+                hdr = bytes([0x81, 126]) + struct.pack("!H", n)
+            conn.sendall(hdr + payload)
+
+        mock_port = find_free_port()
+        stop_mock = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", mock_port))
+        srv.listen(8)
+        srv.settimeout(0.2)
+
+        def handle_conn(conn: socket.socket):
+            try:
+                conn.settimeout(5.0)
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    raw += chunk
+                head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
+                lines = head.split("\r\n")
+                req_line = lines[0]
+                headers = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                if req_line.startswith("GET / "):
+                    body = json.dumps({
+                        "status": "ok",
+                        "board": "Yunmo_x1",
+                        "name": "MockYunmo",
+                        "mac": "aa:bb:cc:dd:ee:ff",
+                        "ip": "127.0.0.1",
+                        "remote_agent_ws_endpoint": "/ws/agent",
+                    }).encode("utf-8")
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("latin1")
+                        + body
+                    )
+                    conn.close()
+                    return
+                if req_line.startswith("GET /ws/agent "):
+                    key = headers["sec-websocket-key"]
+                    accept = base64.b64encode(hashlib.sha1((key + ws_guid).encode("latin1")).digest()).decode("latin1")
+                    conn.sendall(
+                        f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode("latin1")
+                    )
+                    ws_sock_holder.append(conn)
+                    conn.settimeout(0.5)
+                    while not stop_mock.is_set():
+                        try:
+                            opcode, data = read_ws_frame(conn)
+                        except socket.timeout:
+                            continue
+                        except EOFError:
+                            break
+                        if opcode == 0x8:
+                            break
+                        if opcode == 0x1:
+                            msg = json.loads(data.decode("utf-8"))
+                            if msg.get("type") == "hello":
+                                received_hello.append(msg)
+                                send_ws_text(conn, json.dumps({
+                                    "type": "welcome",
+                                    "protocol": "yunmo-a2a/ws-v1",
+                                    "device_name": "MockYunmo",
+                                    "device_ip": "127.0.0.1",
+                                    "device_port": mock_port,
+                                    "mac": "aa:bb:cc:dd:ee:ff",
+                                }))
+                                ws_ready.set()
+                            elif msg.get("type") == "ping":
+                                send_ws_text(conn, json.dumps({"type": "pong"}))
+                            elif msg.get("type") == "task_ack":
+                                received_acks.append(msg)
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        def accept_loop():
+            while not stop_mock.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+        mock_thread = threading.Thread(target=accept_loop, daemon=True)
+        mock_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dsh_home = Path(tmp) / "dsh-home"
+                a2a_port = find_free_port()
+                rc = install_skill.main([
+                    "--agent", "dsh",
+                    "--dsh-home", str(dsh_home),
+                    "--with-a2a",
+                    "--a2a-port", str(a2a_port),
+                    "--rate-limit", "5",
+                ])
+                self.assertEqual(rc, 0)
+
+                env = os.environ.copy()
+                env["DSH_HOME"] = str(dsh_home)
+                env["DSH_TELEMETRY_DISABLED"] = "1"
+                env["YUNMO_A2A_WS_AUTO_CONNECT"] = "1"
+                env["YUNMO_A2A_DEVICES"] = f"127.0.0.1:{mock_port}"
+                env["YUNMO_A2A_WS_DISCOVER_MS"] = "3000"
+                proc = subprocess.Popen(
+                    ["pnpm", "--dir", str(DSH_REPO), "dsh", "web", "--no-open", "--port", "0"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    start_new_session=True,
+                )
+                try:
+                    self.assertTrue(ws_ready.wait(timeout=25.0), "Timed out waiting for DSH plugin WS connect + hello")
+                    self.assertEqual(received_hello[0]["protocol"], "yunmo-a2a/ws-v1")
+
+                    # Check /a2a/health reports connected WS device
+                    status, _, health = http_json(f"http://127.0.0.1:{a2a_port}/a2a/health")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(health["ws_bridge"]["connected_count"], 1)
+                    self.assertEqual(health["ws_bridge"]["devices"][0]["name"], "MockYunmo")
+
+                    # Verify browser half client.js is installed in the DSH bundle
+                    self.assertTrue((dsh_home / "profiles" / "web" / "node_modules" / "dsh-yunmo-a2a" / "client.js").is_file())
+
+                    # Verify /a2a/devices lists discovered Yunmo & toggle disconnects/reconnects live
+                    status, _, dev_snap = http_json(f"http://127.0.0.1:{a2a_port}/a2a/devices")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(dev_snap["mode"], "auto")
+                    self.assertEqual(len(dev_snap["devices"]), 1)
+                    self.assertTrue(dev_snap["devices"][0]["connected"])
+                    self.assertTrue(dev_snap["devices"][0]["ws_supported"])
+
+                    # Dispatch a task from mock Yunmo -> DSH over WebSocket!
+                    send_ws_text(ws_sock_holder[0], json.dumps({
+                        "type": "task",
+                        "request_id": "req-ws-1",
+                        "task": "WS零配置直连测试任务",
+                        "target_page": 4,
+                        "switch_page": True,
+                    }))
+
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline and not received_acks:
+                        time.sleep(0.05)
+                    self.assertEqual(len(received_acks), 1)
+                    self.assertTrue(received_acks[0]["ok"])
+                    self.assertEqual(received_acks[0]["request_id"], "req-ws-1")
+                    self.assertTrue(received_acks[0]["job_id"].startswith("yunmo-"))
+
+                    # Uncheck device -> switches to selected mode, disconnects WS, persists to yunmo-a2a.json
+                    status, _, off_snap = http_json(
+                        f"http://127.0.0.1:{a2a_port}/a2a/selection",
+                        method="POST",
+                        payload={"toggle": {"id": "aa:bb:cc:dd:ee:ff", "enabled": False}},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(off_snap["mode"], "selected")
+                    self.assertFalse(off_snap["devices"][0]["selected"])
+                    self.assertFalse(off_snap["devices"][0]["connected"])
+                    saved_cfg = json.loads((dsh_home / "yunmo-a2a.json").read_text(encoding="utf-8"))
+                    self.assertEqual(saved_cfg["wsSelectionMode"], "selected")
+                    self.assertEqual(saved_cfg["wsSelectedDevices"], [])
+
+                    # Re-check device -> reconnects live and persists selection
+                    status, _, on_snap = http_json(
+                        f"http://127.0.0.1:{a2a_port}/a2a/selection",
+                        method="POST",
+                        payload={"toggle": {"id": "aa:bb:cc:dd:ee:ff", "enabled": True}},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertTrue(on_snap["devices"][0]["selected"])
+                    self.assertTrue(on_snap["devices"][0]["connected"])
+                    saved_cfg2 = json.loads((dsh_home / "yunmo-a2a.json").read_text(encoding="utf-8"))
+                    self.assertIn("aa:bb:cc:dd:ee:ff", saved_cfg2["wsSelectedDevices"])
+                finally:
+                    try:
+                        os.killpg(proc.pid, signal.SIGINT)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait(timeout=5)
+                    if proc.stdout:
+                        proc.stdout.close()
+        finally:
+            stop_mock.set()
+            srv.close()
 
 
 if __name__ == "__main__":

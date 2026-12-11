@@ -112,6 +112,8 @@ def ensure_a2a_config(
             rate_limit if rate_limit is not None else existing.get("rateLimitPerMinute", DEFAULT_RATE_LIMIT)
         ),
         "maxBodyBytes": int(existing.get("maxBodyBytes", 65536)),
+        "wsAutoConnect": bool(existing.get("wsAutoConnect", True)),
+        "wsDevices": list(existing.get("wsDevices", [])) if isinstance(existing.get("wsDevices"), list) else [],
     }
 
     if not dry_run:
@@ -264,11 +266,18 @@ def sync_profile_bundle(
         if bundle_dir.is_symlink():
             bundle_dir.unlink()
         bundle_dir.mkdir(parents=True, exist_ok=True)
-        for filename in ("package.json", "cordis.patch.yml", "yunmo-a2a-plugin.mjs"):
+        for filename in ("package.json", "cordis.patch.yml", "yunmo-a2a-plugin.mjs", "client.js"):
             src = a2a_source_dir / filename
             if not src.is_file():
                 raise FileNotFoundError(f"missing bundle asset: {src}")
             shutil.copy2(src, bundle_dir / filename)
+        locale_src = a2a_source_dir / "locale"
+        if locale_src.is_dir():
+            locale_dst = bundle_dir / "locale"
+            locale_dst.mkdir(parents=True, exist_ok=True)
+            for item in sorted(locale_src.glob("*.json")):
+                if item.is_file():
+                    shutil.copy2(item, locale_dst / item.name)
         _write_private_file(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", mode=0o600)
     return manifest_path
 

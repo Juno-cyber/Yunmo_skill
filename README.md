@@ -72,20 +72,20 @@ python3 scripts/install_skill.py --target /path/to/your-agent/skills/yunmo-contr
 
 ### DeepSeek Harness (DSH) 免配置 A2A 协同（云墨语音直驱电脑算力）
 
-执行 `--agent dsh --with-a2a` 会把 `a2a/` 包装为 DSH 原生插件包 `dsh-yunmo-a2a` 安装到 `$DSH_HOME/profiles/web/`，并生成 `0600` 权限的 `$DSH_HOME/yunmo-a2a.json`（自动生成 256-bit Bearer Token、默认 10 次/分钟限流、默认复用历史会话、仅新建会话时设 `workspace-write` 初始权限且不覆盖会话中手动调整的权限等级）：
+执行 `--agent dsh --with-a2a` 会把 `a2a/` 包装为 DSH 原生插件包 `dsh-yunmo-a2a` 安装到 `$DSH_HOME/profiles/web/`，并生成 `0600` 权限的 `$DSH_HOME/yunmo-a2a.json`（默认开启局域网自动发现 + WebSocket 反向直连、保留 10 次/分钟限流、默认复用历史会话、仅新建会话时设 `workspace-write` 初始权限且不覆盖会话中手动调整的权限等级）：
 
 ```bash
-# 一键安装 Skill + 注册 DSH 原生插件 + 自动扫描配对云墨
-./deploy.sh --agent dsh --with-a2a --pair
+# 一键安装 Skill + 注册 DSH 原生插件（开启 DSH 后自动发现并直连局域网云墨，无需手动填 IP/Token）
+./deploy.sh --agent dsh --with-a2a
 
-# 查看注册与运行状态 / 命令行启停 / 卸载注册
+# 查看注册、直连云墨状态 / 命令行启停 / 卸载注册
 python3 scripts/install_skill.py --agent dsh --a2a-status
 python3 scripts/install_skill.py --agent dsh --disable-a2a
 python3 scripts/install_skill.py --agent dsh --enable-a2a
 python3 scripts/install_skill.py --agent dsh --uninstall-a2a
 ```
 
-安装完成后，平时直接正常启动 DSH（桌面端或 `dsh web`）即可自动就绪，无需 `--patch` 参数；在 DSH「插件」页面里会直接显示 **`dsh-yunmo-a2a`** 开关，点关闭即刻释放 `:3081` 端口，点开启即刻恢复，无需重启 DSH。
+安装完成后，平时直接正常启动 DSH（桌面端或 `dsh web`）即可自动发现局域网内的云墨并主动建立 `ws://<云墨IP>:8080/ws/agent` 长连接（无需在电脑放行入站端口，也不需要在云墨 `/ui` 手动填写电脑 IP 和 Token；电脑换 IP 或云墨重置后均自动重连）。在 DSH「插件」页面里点关闭 **`dsh-yunmo-a2a`** 开关会立即断开长连接并释放 `:3081` 端口，点开启即刻自动重连，无需重启 DSH。如需兼容旧版固件的 HTTP 回调，仍可追加 `--pair` 或在 `/ui` 配置回调地址。
 
 ## 发现与刷新
 

@@ -1,11 +1,13 @@
 {
   "name": "dsh-yunmo-a2a",
-  "version": "1.0.0",
-  "description": "云墨「小帮手」A2A 远程任务插件（Token 鉴权、限流、历史会话复用、界面一键热开关）",
+  "version": "1.1.0",
+  "description": "云墨「小帮手」A2A 远程任务插件（局域网扫描、设备点选、WebSocket 零配置直连）",
   "type": "module",
   "main": "./yunmo-a2a-plugin.mjs",
   "exports": {
     ".": "./yunmo-a2a-plugin.mjs",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -13,6 +15,9 @@
     "bundle": {
       "patch": "./cordis.patch.yml",
       "listedByDefault": true
+    },
+    "client": {
+      "platform": "web"
     }
   }
 }

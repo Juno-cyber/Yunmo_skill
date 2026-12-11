@@ -15,7 +15,8 @@ GROUPS = {
     "references": ("*.md",),
     "templates": ("*.sh", "*.md", "*.svg", "*.layout"),
     "assets": ("*.json", "*.bin", "*.png"),
-    "a2a": ("*.mjs", "*.json", "*.yml"),
+    "a2a": ("*.mjs", "*.js", "*.json", "*.yml"),
+    "a2a/locale": ("*.json",),
 }
 SOURCE_RECORD = ".yunmo-source.json"
 
@@ -99,8 +100,13 @@ def _print_a2a_status(dsh_home: Path, profile: str) -> int:
     print(f"Yunmo A2A URL     : http://{lan_ip}:{port}{cfg.get('path', '/a2a/task')}")
     if health:
         rl = health.get("rate_limit", {})
+        ws = health.get("ws_bridge", {})
+        ws_devs = ws.get("devices") if isinstance(ws.get("devices"), list) else []
+        ws_online = [f"{d.get('name', 'Yunmo')}@{d.get('ip')}:{d.get('port')}" for d in ws_devs if d.get("connected")]
         print(f"Live Listener     : RUNNING ({health.get('listen')}, active_session={health.get('active_session_id')}, "
               f"rate_used={rl.get('used_in_last_minute', 0)}/{rl.get('limit_per_minute', '?')})")
+        print(f"WS Auto-Connect   : {'ON' if ws.get('enabled', True) else 'OFF'} "
+              f"({', '.join(ws_online) if ws_online else 'scanning LAN for Yunmo...'})")
     else:
         print(f"Live Listener     : NOT RUNNING on 127.0.0.1:{port} (start DSH or enable {a2a.BUNDLE_NAME} in DSH Plugins UI)")
     return 0
