@@ -151,7 +151,7 @@ class ImageAndCardTests(unittest.TestCase):
             with open(pgm_path, "wb") as handle:
                 handle.write(b"P5\n32 32\n255\n" + pixels)
 
-            for mode in ("atkinson", "floyd", "lineart", "crisp"):
+            for mode in ("atkinson", "floyd", "bayer", "lineart", "crisp"):
                 out_bin = os.path.join(tmpdir, f"{mode}.bin")
                 out_png = os.path.join(tmpdir, f"{mode}.png")
                 rc = img_to_epaper.main([
@@ -164,6 +164,12 @@ class ImageAndCardTests(unittest.TestCase):
                 self.assertEqual(len(raw), ((64 + 7) // 8) * 48)
                 with open(out_png, "rb") as handle:
                     self.assertTrue(handle.read().startswith(b"\x89PNG\r\n\x1a\n"))
+
+            compare_png = os.path.join(tmpdir, "compare.png")
+            rc = img_to_epaper.main([pgm_path, "--w", "64", "--h", "48", "--compare", compare_png])
+            self.assertEqual(rc, 0)
+            with open(compare_png, "rb") as handle:
+                self.assertTrue(handle.read().startswith(b"\x89PNG\r\n\x1a\n"))
 
             # Create a tiny uncompressed 4x4 24-bit BMP
             bmp_path = os.path.join(tmpdir, "tiny.bmp")
@@ -185,6 +191,8 @@ class ImageAndCardTests(unittest.TestCase):
             ["--style", "sparkline", "--badge", "FOCUS", "--values", "2,3.5,3,4.5,4,5,4.5", "--title", "本周专注"],
             ["--style", "heatmap", "--badge", "HABIT", "--cells", "1,1,0,1,1,1,1,0,1,1,1,1,1,1", "--title", "每日阅读"],
             ["--style", "poster-card", "--badge", "QUOTE", "--icon", "book", "--text", "人间有味是清欢。", "--footer", "诗词-宋 苏轼"],
+            ["--style", "metric-grid", "--items", "温度:24C,湿度:55%,专注:3h,待办:2"],
+            ["--style", "agent-brief", "--badge", "SUMMARY", "--title", "今日重构进展", "--items", "释放601KB空间,防残影局刷上线,新增抖动与模板", "--footer", "12-12 20:10"],
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             for idx, argv in enumerate(cases):

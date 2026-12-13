@@ -7,6 +7,7 @@ via Python stdlib fallback.
 Modes:
   atkinson  Atkinson error diffusion (default; clean highlights, ideal for e-paper photos)
   floyd     Floyd-Steinberg dithering (rich midtone gradients)
+  bayer     Ordered 4x4 Bayer halftone (crisp geometric/editorial texture without worms)
   lineart   Auto-contrast + Otsu threshold (ideal for sketches, manga, icons, logos)
   crisp     Nearest-neighbor + hard threshold (ideal for QR codes & pixel art)
 
@@ -259,14 +260,47 @@ def otsu_threshold(rows):
     return best_t
 
 
-def binarize(rows, mode="atkinson", threshold=None, invert=False):
+def sharpen_gray(rows, sharpness=50):
+    """Apply 3x3 Unsharp Mask sharpening (0..100) before dithering for crisp e-paper edges."""
+    if not sharpness or sharpness <= 0:
+        return rows
+    h = len(rows)
+    w = len(rows[0]) if h else 0
+    if w < 3 or h < 3:
+        return rows
+    gain = (max(0.0, min(100.0, float(sharpness))) / 100.0) * 1.4
+    out = [[0.0] * w for _ in range(h)]
+    for y in range(h):
+        ym = y - 1 if y > 0 else 0
+        yp = y + 1 if y + 1 < h else h - 1
+        r_m, r_c, r_p = rows[ym], rows[y], rows[yp]
+        out_row = out[y]
+        for x in range(w):
+            xm = x - 1 if x > 0 else 0
+            xp = x + 1 if x + 1 < w else w - 1
+            blur = (
+                r_m[xm] + 2.0 * r_m[x] + r_m[xp]
+                + 2.0 * r_c[xm] + 4.0 * r_c[x] + 2.0 * r_c[xp]
+                + r_p[xm] + 2.0 * r_p[x] + r_p[xp]
+            ) / 16.0
+            c = r_c[x]
+            v = c + (c - blur) * gain
+            out_row[x] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+    return out
+
+
+def binarize(rows, mode="atkinson", threshold=None, invert=False, sharpness=None):
     """Convert grayscale float grid (0=black, 255=white) to 1-bpp grid (1=black, 0=white)."""
     h = len(rows)
     w = len(rows[0])
     buf = [list(row) for row in rows]
 
-    if mode in ("atkinson", "floyd", "lineart"):
+    if mode in ("atkinson", "floyd", "bayer", "lineart"):
         buf = auto_contrast(buf, clip_pct=0.02 if mode != "lineart" else 0.01)
+
+    eff_sharp = (50 if mode in ("atkinson", "floyd", "bayer") else 0) if sharpness is None else sharpness
+    if eff_sharp > 0 and mode != "crisp":
+        buf = sharpen_gray(buf, eff_sharp)
 
     if mode == "crisp":
         t = 128 if threshold is None else threshold
@@ -274,6 +308,18 @@ def binarize(rows, mode="atkinson", threshold=None, invert=False):
     elif mode == "lineart":
         t = otsu_threshold(buf) if threshold is None else threshold
         grid = [[1 if buf[y][x] < t else 0 for x in range(w)] for y in range(h)]
+    elif mode == "bayer":
+        bayer = (
+            (8, 136, 40, 168),
+            (200, 72, 232, 104),
+            (56, 184, 24, 152),
+            (248, 120, 216, 88),
+        )
+        bias = (128 if threshold is None else threshold) - 128
+        grid = [
+            [1 if buf[y][x] < max(1, min(255, bayer[y & 3][x & 3] + bias)) else 0 for x in range(w)]
+            for y in range(h)
+        ]
     else:
         t = 128 if threshold is None else threshold
         grid = [[0] * w for _ in range(h)]
@@ -302,13 +348,32 @@ def binarize(rows, mode="atkinson", threshold=None, invert=False):
     return grid
 
 
-def convert_image_to_1bpp(path, width, height, mode="atkinson", fit="contain", threshold=None, invert=False):
+def convert_image_to_1bpp(path, width, height, mode="atkinson", fit="contain", threshold=None, invert=False, sharpness=None):
     if not (1 <= width <= builder.SCREEN_WIDTH and 1 <= height <= builder.SCREEN_HEIGHT):
         raise builder.BuildError("target dimensions must fit inside 296x128")
     gray = load_grayscale(path)
     resized = resize_gray(gray, width, height, fit=fit, nearest=(mode == "crisp"))
-    grid = binarize(resized, mode=mode, threshold=threshold, invert=invert)
+    grid = binarize(resized, mode=mode, threshold=threshold, invert=invert, sharpness=sharpness)
     return grid, pack_1bpp(grid, width, height)
+
+
+def render_compare_sheet(path, width, height, out_png, fit="contain", threshold=None, invert=False, sharpness=None):
+    """Render a 2x2 side-by-side PNG comparing atkinson, floyd, bayer, and lineart."""
+    gray = load_grayscale(path)
+    resized = resize_gray(gray, width, height, fit=fit, nearest=False)
+    modes = ("atkinson", "floyd", "bayer", "lineart")
+    grids = [binarize(resized, mode=m, threshold=threshold, invert=invert, sharpness=sharpness) for m in modes]
+    gap = 4
+    total_w = width * 2 + gap
+    total_h = height * 2 + gap
+    sheet = [[180] * total_w for _ in range(total_h)]
+    offsets = ((0, 0), (width + gap, 0), (0, height + gap), (width + gap, height + gap))
+    for grid, (ox, oy) in zip(grids, offsets):
+        for y in range(height):
+            for x in range(width):
+                sheet[oy + y][ox + x] = 0 if grid[y][x] else 255
+    write_grayscale_png(sheet, out_png, scale=2)
+    return out_png
 
 
 def make_parser():
@@ -316,13 +381,17 @@ def make_parser():
     parser.add_argument("input", help="source image path (PNG/JPG/WebP with Pillow, or BMP/PGM/PPM/PBM)")
     parser.add_argument("--w", type=int, default=96, help="target width in px (1..296, default 96)")
     parser.add_argument("--h", type=int, default=96, help="target height in px (1..128, default 96)")
-    parser.add_argument("--mode", choices=("atkinson", "floyd", "lineart", "crisp"), default="atkinson")
+    parser.add_argument("--mode", choices=("atkinson", "floyd", "bayer", "lineart", "crisp"), default="atkinson")
     parser.add_argument("--fit", choices=("contain", "cover", "stretch"), default="contain")
     parser.add_argument("--threshold", type=int, help="optional 0-255 binarization threshold")
+    parser.add_argument("--sharpen", type=int, default=None, help="pre-dither edge sharpness 0-100 (default 50 for dither modes, 0 for crisp)")
     parser.add_argument("--invert", action="store_true", help="invert black/white output")
     parser.add_argument("--out", help="save raw 1-bpp bitmap bytes to this path")
     parser.add_argument("--preview", help="save a 2x scaled PNG preview to this path")
+    parser.add_argument("--compare", help="save a 2x2 comparison PNG (atkinson/floyd/bayer/lineart)")
     parser.add_argument("--upload", metavar="DEVICE_IP", help="upload directly to a Yunmo device")
+    parser.add_argument("--device-dither", action="store_true",
+                        help="send raw gray8 bytes so the Yunmo firmware performs dithering on-device")
     parser.add_argument("--name", help="asset name on device when using --upload (letters/digits/_/. only)")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--timeout", type=float, default=builder.DEFAULT_TIMEOUT)
@@ -334,11 +403,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.threshold is not None and not 0 <= args.threshold <= 255:
         raise builder.BuildError("--threshold must be in [0, 255]")
+    if args.sharpen is not None and not 0 <= args.sharpen <= 100:
+        raise builder.BuildError("--sharpen must be in [0, 100]")
     if args.upload and not args.name:
         raise builder.BuildError("--upload requires --name ASSET_NAME")
 
     grid, raw = convert_image_to_1bpp(
-        args.input, args.w, args.h, mode=args.mode, fit=args.fit, threshold=args.threshold, invert=args.invert
+        args.input, args.w, args.h, mode=args.mode, fit=args.fit,
+        threshold=args.threshold, invert=args.invert, sharpness=args.sharpen
     )
     if args.out:
         with open(args.out, "wb") as handle:
@@ -348,12 +420,29 @@ def main(argv=None):
         gray_out = [[0 if cell else 255 for cell in row] for row in grid]
         write_grayscale_png(gray_out, args.preview, scale=2)
         print(f"Preview: {args.preview}")
+    if args.compare:
+        render_compare_sheet(
+            args.input, args.w, args.h, args.compare, fit=args.fit,
+            threshold=args.threshold, invert=args.invert, sharpness=args.sharpen
+        )
+        print(f"Compare sheet: {args.compare}")
     if args.upload:
         client = builder.DeviceClient(args.upload, port=args.port, timeout=args.timeout)
         client.health()
-        client.upload_image(args.name, raw)
-        print(f"Uploaded: {args.name} ({len(raw)} bytes, {args.w}x{args.h}) -> {args.upload}")
-    if not (args.out or args.preview or args.upload):
+        if args.device_dither:
+            gray = load_grayscale(args.input)
+            resized = resize_gray(gray, args.w, args.h, fit=args.fit, nearest=(args.mode == "crisp"))
+            gray_bytes = bytes(int(max(0, min(255, round(v)))) for row in resized for v in row)
+            dither_mode = "threshold" if args.mode in ("crisp", "lineart") else args.mode
+            res = client.upload_gray8_image(
+                args.name, gray_bytes, args.w, args.h,
+                dither=dither_mode, threshold=args.threshold, invert=args.invert
+            )
+            print(f"Uploaded (device-dither={dither_mode}): {args.name} ({res.get('size')} bytes, {args.w}x{args.h}) -> {args.upload}")
+        else:
+            client.upload_image(args.name, raw)
+            print(f"Uploaded: {args.name} ({len(raw)} bytes, {args.w}x{args.h}) -> {args.upload}")
+    if not (args.out or args.preview or args.compare or args.upload):
         print(f"Converted: {args.w}x{args.h} ({len(raw)} bytes, mode={args.mode})")
     return 0
 

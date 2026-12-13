@@ -336,6 +336,27 @@ class MonoCanvas:
                 if ((px + py + offset) % step) == 0 and ((px % step) == 0 or (py % step) == 0):
                     self.set_pixel(px, py, 1)
 
+    def draw_bayer_rect(self, x, y, w, h, shade=1):
+        """Draw a 5-level Bayer 4x4 ordered halftone fill (shade: 0=white, 1=25%, 2=50%, 3=75%, 4=black)."""
+        shade = max(0, min(4, int(shade)))
+        if shade == 0:
+            self.fill_rect(x, y, w, h, 0)
+            return
+        if shade >= 4:
+            self.fill_rect(x, y, w, h, 1)
+            return
+        bayer = (
+            (0, 8, 2, 10),
+            (12, 4, 14, 6),
+            (3, 11, 1, 9),
+            (15, 7, 13, 5),
+        )
+        cutoff = shade * 4
+        for py in range(int(y), int(y + h)):
+            row = bayer[py & 3]
+            for px in range(int(x), int(x + w)):
+                self.set_pixel(px, py, 1 if row[px & 3] < cutoff else 0)
+
     def draw_line(self, x1, y1, x2, y2, width=1, value=1):
         x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
         dx = abs(x2 - x1)

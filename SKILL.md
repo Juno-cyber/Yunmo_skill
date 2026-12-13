@@ -3,7 +3,7 @@ name: yunmo-control
 description: Discover and control Yunmo (云墨) e-paper devices on a trusted LAN, including high-craft visual layouts, image/chart rendering, custom pages, home-page settings, standard/Qwen realtime voice configuration, and local Agent management. Use for device operation over local HTTP, not cloud/MQTT control.
 license: MIT
 metadata:
-  version: 3.5.0
+  version: 3.6.0
   author: Juno-cyber
   platforms: [linux, macos, windows]
   prerequisites:
@@ -15,7 +15,7 @@ metadata:
 
 # 云墨 LAN 控制指南（Yunmo_x1 · 296×128）
 
-在本 skill 目录下运行命令。核心脚本仅依赖 Python 3.10+ 标准库（Windows 用 `py -3 -X utf8` 替代 `python3`）。目标固件：**2.5.2.12**（向下兼容旧版可用 API）。
+在本 skill 目录下运行命令。核心脚本仅依赖 Python 3.10+ 标准库（Windows 用 `py -3 -X utf8` 替代 `python3`）。目标固件：**2.5.2.17**（向下兼容旧版可用 API）。
 
 ## 1. 快速启动（先发现，再操作）
 
@@ -34,10 +34,10 @@ python3 scripts/yunmo_discovery.py --json --save
 
 | 用户需求 | 首选命令 | 说明 |
 |---|---|---|
-| 查状态 / 列页面 / 看元素 / 切页 | `python3 scripts/yunmo.py IP health\|pages\|elements N\|show N` | 先 `pages` 再决定写入哪一页 |
+| 查状态 / 诊断 / 列页面 / 看元素 / 切页 | `python3 scripts/yunmo.py IP health\|diagnostics\|pages\|elements N\|show N` | 先 `pages` 再决定写入哪一页；`diagnostics` 看内存与防残影刷新计数 |
 | 排一页好看的待办 / 金句 / 时钟 / 看板 / 状态牌 / 简报 | `python3 scripts/compose_page.py --preset <name> ... --apply IP PAGE` | **首选**：零手算坐标、防重叠、自动清洗缺字 |
-| 做高颜值圆角阴影卡片 / 大数字 / 折线图 / 打卡热力图 / 混合时钟 | `python3 scripts/render_card.py --style <style> ... --apply IP PAGE` | 生成 1-bpp 设计感底图 + 原生文字/实时时钟 |
-| 上传用户照片 / 插画 / 二维码到墨水屏 | `python3 scripts/img_to_epaper.py <file> --w 96 --h 96 --mode atkinson\|lineart\|crisp --upload IP --name <id>` | 支持 Atkinson 抖动、线稿、二维码；再配 `compose_page.py --preset photo` |
+| 做高颜值圆角阴影卡片 / 2×2 指标网格 / AI 简报 / 折线图 / 热力图 / 混合时钟 | `python3 scripts/render_card.py --style <style> ... --apply IP PAGE` | 含 Bayer 网点底纹底图 + 原生清晰文字/实时时钟（支持 `clock-card/big-metric/sparkline/heatmap/poster-card/metric-grid/agent-brief`） |
+| 上传照片 / 插画 / 海报 / 二维码，或程序创作复杂灰度画作 | `python3 scripts/img_to_epaper.py <file> --w 296 --h 128 --mode atkinson\|floyd\|bayer\|lineart\|crisp --upload IP --name <id>` | 默认自动对比度 + 清晰度锐化（`--sharpen 50`）：风景/插画选 `atkinson`、人像选 `floyd`、复古网点选 `bayer`、线稿选 `lineart`、二维码选 `crisp`；需图文混排时改 `--w 96 --h 96` 配 `compose_page.py --preset photo` |
 | 仅修改已有页面的某一条文本 | `python3 scripts/yunmo.py IP call fridge.page.element.control --args-file args.json` | 用稳定 ID `action=update`，不清屏 |
 | 自定义手写 `.layout` | `python3 scripts/quick_page_builder.py IP PAGE FILE --check --strict --sanitize` | 校验碰撞与缺字后再去掉 `--check` 推送；可加 `--preview out.png` |
 | 常驻首页 / 语音配置 / 千问实时 / 本地 Agent | `python3 scripts/yunmo.py IP home\|voice\|voice-config\|agent` | 写语音配置前先检查 `health.audio_ready` |

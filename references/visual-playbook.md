@@ -16,7 +16,9 @@
 | 习惯打卡 / 学习连续记录 | `render_card.py --style heatmap` | GitHub 风格圆角打卡格子 + 坚持天数 |
 | 每日金句 / 桌面格言 / 问候卡片 | `render_card.py --style poster-card` 或 `compose_page.py --preset quote` | 自动选字号（16/14/12px）+ 居中留白 + 规范脚注 |
 | 桌面状态牌（专注中 / 开会中 / 勿扰） | `compose_page.py --preset status` | 双线外框 + 24×24 图标 + 高对比标题 |
-| 用户发来的照片 / 插画 / 二维码 | `img_to_epaper.py` + `compose_page.py --preset photo` | Atkinson 抖动（照片）/ Otsu 线稿 / 硬阈值二维码 |
+| 4 格数据仪表盘 / AI 任务简报卡 | `render_card.py --style metric-grid` / `agent-brief` | Bayer 4×4 网点底纹标题条 + 圆角阴影卡片 + 清晰原生中文 |
+| 用户发来的照片 / 插画 / 二维码 | `img_to_epaper.py`（配图时叠加 `compose_page.py --preset photo`） | 内置自动对比度 + 抖动前锐化（`--sharpen 50`）：风景/日常选 `atkinson`、人像/光影选 `floyd`、复古网点海报选 `bayer`、漫画线稿选 `lineart`、二维码选 `crisp` |
+| 凭空创作复杂艺术图（山水/光影/插画，无原图） | 先用 Python 生成 296×128 灰度 PGM/PNG，再经 `img_to_epaper.py --mode atkinson\|floyd\|bayer --upload` | 绝不用 `rect/line` 简陋拼接复杂图案；程序生成灰度图 + 抖动可呈现完整水墨与立体层次 |
 | 仅改页面上某一条已有文字 | `yunmo.py IP call fridge.page.element.control` (`action=update`) | 不清屏、局部刷新，最快最省电 |
 
 ---

@@ -57,6 +57,7 @@ def main(argv=None):
     parser.add_argument("--expect-mac", help="refuse a different device before any write")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("health")
+    sub.add_parser("diagnostics", help="read runtime telemetry (heap, refresh/anti-ghost counts, voice, network)")
     sub.add_parser("pages")
     for command in ("elements", "layout"):
         item = sub.add_parser(command)
@@ -116,6 +117,8 @@ def main(argv=None):
         raise BuildError("device audio is not ready; no voice configuration was written")
     if args.command == "health":
         result = health
+    elif args.command == "diagnostics":
+        result = client.http_json("/api/diagnostics")
     elif args.command == "pages":
         result = client.call("fridge.page.control", {"action": "list"})
     elif args.command == "elements":

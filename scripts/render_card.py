@@ -13,6 +13,8 @@ Card styles:
   sparkline    Shadow card + plotted trend curve with dots & min/max + CJK title/footer
   heatmap      Shadow card + GitHub-style habit check-in grid + CJK title & streak summary
   poster-card  Double-framed rounded card with subtle stipple header & centered CJK quote/title
+  metric-grid  2x2 rounded shadow dashboard tiles with Bayer halftone strips + crisp metrics & CJK labels
+  agent-brief  Editorial AI summary card with Bayer header, inverted badge, 3 bullet takeaways & footer
 """
 
 import argparse
@@ -270,12 +272,100 @@ def render_poster_card(args, asset_name):
     return canvas, "\n".join(lines) + "\n"
 
 
+def _parse_kv_items(raw):
+    items = []
+    if not raw:
+        return items
+    for entry in raw.replace("，", ",").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ":" in entry or "：" in entry:
+            sep = ":" if ":" in entry else "："
+            k, v = entry.split(sep, 1)
+            items.append((k.strip(), v.strip()))
+        else:
+            items.append((entry, "-"))
+    return items
+
+
+def render_metric_grid(args, asset_name):
+    """2x2 rounded shadow metric dashboard with Bayer halftone header strips."""
+    canvas = MonoCanvas(SCREEN_WIDTH, SCREEN_HEIGHT)
+    pairs = _parse_kv_items(args.items)
+    if not pairs:
+        pairs = [("温度", "24C"), ("湿度", "55%"), ("专注", "3h"), ("待办", "2")]
+    pairs = pairs[:4]
+
+    coords = ((8, 6), (152, 6), (8, 67), (152, 67))
+    tile_w, tile_h = 136, 55
+    lines = [
+        "clear",
+        f"image id=bg name={asset_name} x=0 y=0 w=296 h=128",
+    ]
+    for idx, (label, value) in enumerate(pairs):
+        tx, ty = coords[idx]
+        canvas.draw_rounded_rect(tx, ty, tile_w, tile_h, radius=5, filled=False, shadow=True)
+        canvas.draw_bayer_rect(tx + 3, ty + 3, tile_w - 6, 13, shade=1)
+        canvas.draw_line(tx + 2, ty + 17, tx + tile_w - 3, ty + 17, width=1, value=1)
+        val_txt = truncate_text(_clean(value, "-"), 16, tile_w - 16)
+        lbl_txt = truncate_text(_clean(label, f"指标{idx + 1}"), 12, tile_w - 14)
+        # Clear a clean white pill behind the Chinese header label (classic Mac titlebar look)
+        lbl_w = min(tile_w - 12, sum(12 if ord(ch) > 127 else 7 for ch in lbl_txt) + 6)
+        canvas.fill_rect(tx + 5, ty + 3, lbl_w, 13, 0)
+        lines.append(f"text id=k{idx + 1} text={_q(lbl_txt)} x={tx + 8} y={ty + 3} font_size=12 max_width={tile_w - 14}")
+        lines.append(f"text id=v{idx + 1} text={_q(val_txt)} x={tx + 8} y={ty + 26} font_size=16 max_width={tile_w - 16} align=center")
+    lines.append("refresh")
+    return canvas, "\n".join(lines) + "\n"
+
+
+def render_agent_brief(args, asset_name):
+    """Editorial AI/Agent summary card with Bayer halftone header, badge, and 3 crisp bullet points."""
+    canvas = MonoCanvas(SCREEN_WIDTH, SCREEN_HEIGHT)
+    canvas.draw_rounded_rect(6, 6, 284, 116, radius=7, filled=False, shadow=True)
+    canvas.draw_bayer_rect(10, 10, 276, 20, shade=1)
+    badge = (args.badge or "BRIEF").upper()[:12]
+    bw, _ = canvas.draw_pill_badge_ascii(badge, 14, 13, scale=1, pad_x=5, pad_y=2)
+    canvas.draw_line(12, 33, 284, 33, width=1, value=1)
+
+    title = truncate_text(_clean(args.title, "任务简报"), 14, max(80, 260 - bw))
+    title_x = 20 + bw
+    title_w = min(282 - title_x, sum(14 if ord(ch) > 127 else 8 for ch in title) + 8)
+    canvas.fill_rect(title_x - 3, 11, title_w, 18, 0)
+    raw_items = [tok.strip() for tok in (args.items or "").replace("，", ",").split(",") if tok.strip()]
+    if not raw_items:
+        fallback = _clean(args.text or args.subtitle, "已完成整理，等待确认下一步。")
+        raw_items = wrap_text_lines(fallback, 12, 248, max_lines=3)
+    bullets = raw_items[:3]
+
+    lines = [
+        "clear",
+        f"image id=bg name={asset_name} x=0 y=0 w=296 h=128",
+        f"text id=title text={_q(title)} x={title_x} y=12 font_size=14 max_width={max(80, 260 - bw)}",
+    ]
+    for idx, item in enumerate(bullets):
+        by = 41 + idx * 20
+        canvas.fill_rect(16, by + 4, 5, 5, 1)
+        clean_item = truncate_text(_clean(item), 12, 252)
+        lines.append(f"text id=pt{idx + 1} text={_q(clean_item)} x=26 y={by} font_size=12 max_width=254")
+
+    if args.footer:
+        canvas.draw_line(14, 101, 282, 101, width=1, value=1)
+        foot = truncate_text(_clean(args.footer), 12, 260)
+        lines.append(f"text id=foot text={_q(foot)} x=16 y=104 font_size=12 max_width=264 align=right")
+
+    lines.append("refresh")
+    return canvas, "\n".join(lines) + "\n"
+
+
 STYLES = {
     "clock-card": render_clock_card,
     "big-metric": render_big_metric,
     "sparkline": render_sparkline,
     "heatmap": render_heatmap,
     "poster-card": render_poster_card,
+    "metric-grid": render_metric_grid,
+    "agent-brief": render_agent_brief,
 }
 
 
@@ -293,6 +383,7 @@ def make_parser():
     parser.add_argument("--progress", type=int, help="optional 0-100 progress bar for big-metric")
     parser.add_argument("--values", help="comma-separated numbers for sparkline")
     parser.add_argument("--cells", help="comma-separated 0/1 flags for heatmap (up to 42)")
+    parser.add_argument("--items", help="comma-separated items (label:value for metric-grid, bullet points for agent-brief)")
     parser.add_argument("--icon", help="optional 24x24 pixel art icon")
     parser.add_argument("--out-bin", help="write raw 4736-byte 1-bpp background bitmap here")
     parser.add_argument("--out-layout", help="write paired .layout DSL here")

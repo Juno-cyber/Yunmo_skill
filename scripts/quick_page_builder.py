@@ -154,7 +154,7 @@ class DeviceClient:
     def http_json(self, path, body=None):
         """Small direct HTTP configuration/preview endpoints, without retries."""
         if path not in ("/api/home_page", "/api/device_name", "/api/websocket_url",
-                        "/api/voice_config", "/api/agent") and not (
+                        "/api/voice_config", "/api/agent", "/api/diagnostics") and not (
                 path.startswith("/api/page_layout?page=") and path.split("=")[-1] in map(str, range(1, 16))):
             raise BuildError("unsupported HTTP configuration/preview path")
         payload = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -254,6 +254,41 @@ class DeviceClient:
             raise BuildError("image upload returned invalid JSON") from exc
         if not isinstance(result, dict) or result.get("error") or result.get("status") not in ("success", "ok"):
             raise BuildError(f"image upload was not successful: {result}")
+
+    def upload_gray8_image(self, name, gray_bytes, width, height, dither="atkinson", threshold=None, invert=False):
+        """Upload raw 8-bit grayscale bytes (w*h) for on-device dithering to 1-bpp."""
+        if not valid_image_name(name):
+            raise BuildError("image name must be a safe basename of at most 64 characters")
+        params = {
+            "name": name,
+            "format": "gray8",
+            "w": int(width),
+            "h": int(height),
+            "dither": dither,
+        }
+        if threshold is not None:
+            params["threshold"] = int(threshold)
+        if invert:
+            params["invert"] = "1"
+        query = urllib.parse.urlencode(params)
+        request = urllib.request.Request(
+            self.base_url + "/api/canvas_image?" + query,
+            data=gray_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        try:
+            with DEVICE_OPENER.open(request, timeout=self.timeout) as response:
+                raw = self._read_limited(response)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise BuildError(f"gray8 image upload failed: {exc}") from exc
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BuildError("gray8 image upload returned invalid JSON") from exc
+        if not isinstance(result, dict) or result.get("error") or result.get("status") not in ("success", "ok"):
+            raise BuildError(f"gray8 image upload was not successful: {result}")
+        return result
 
 
 def parse_value(value):
