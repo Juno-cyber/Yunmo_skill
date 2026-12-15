@@ -392,6 +392,51 @@ class UpdateCheckTests(unittest.TestCase):
         self.assertIn(["merge-base", "--is-ancestor", "remote", "local"], calls)
         self.assertFalse(any(args[0] == "merge" for args in calls))
 
+    def test_report_and_a2a_status_commands(self):
+        captured = []
+
+        class FakeClient:
+            def __init__(self, host, port, timeout):
+                self.host = host
+
+            def health(self):
+                return {"status": "ok", "board": "Yunmo_x1", "mac": "aa:bb:cc:dd:ee:ff"}
+
+            def http_json(self, path, body=None):
+                captured.append((path, body))
+                return {"status": "ok", "path": path, "body": body}
+
+        with mock.patch.object(yunmo, "DeviceClient", FakeClient):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = yunmo.main([
+                    "192.168.1.2", "report",
+                    "--job", "yunmo-abc12345",
+                    "--session", "财务",
+                    "--page", "4",
+                    "--summary", "北京三日行程已更新到第4页",
+                    "--speak", "北京三日行程已经画好放在第4页了，需要我补充美食推荐吗？",
+                    "--followup",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured[-1][0], "/api/a2a_result")
+            body = captured[-1][1]
+            self.assertEqual(body["job_id"], "yunmo-abc12345")
+            self.assertEqual(body["session_name"], "财务")
+            self.assertEqual(body["page"], 4)
+            self.assertEqual(body["notify_mode"], "speak")
+            self.assertTrue(body["expect_followup"])
+
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = yunmo.main(["192.168.1.2", "a2a-status"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(captured[-1], ("/api/a2a_result", None))
+
+            # Local validation rejects empty summary + speak before touching hardware
+            with self.assertRaises(yunmo.BuildError):
+                yunmo.main(["192.168.1.2", "report"])
+
     def test_current_remote_head_avoids_git_fetch(self):
         calls = []
 

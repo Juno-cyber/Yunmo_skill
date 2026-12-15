@@ -104,3 +104,46 @@ the user's specific request and should be read back after mutation.
 `GET /api/agent/session_log?mode=pipeline|realtime` exports NDJSON and may contain
 conversation history. Treat it as sensitive user data and do not collect or
 transmit it unless the user requests that export.
+
+## A2A dual-agent collaboration (`/api/a2a_result`)
+
+When the desktop agent finishes or fails a task dispatched by Yunmo, report a concise
+result back so Yunmo remembers the outcome across sleep/wake cycles (2-hour TTL,
+persisted across reboots) and notifies the user appropriately:
+
+```bash
+# Read current A2A task ledger and quiet_hours flag
+python3 scripts/yunmo.py DEVICE_IP a2a-status
+
+# Silent or chime-only update (e.g. routine dashboard update)
+python3 scripts/yunmo.py DEVICE_IP report \
+  --job yunmo-1234abcd --status done --page 4 \
+  --summary "已更新第4页北京3日行程卡片" --mode chime
+
+# Proactive voice announcement with 15s follow-up listening window
+python3 scripts/yunmo.py DEVICE_IP report \
+  --job yunmo-1234abcd --session "财务" --status done --page 4 \
+  --summary "北京3日行程已完成，覆盖故宫、长城与胡同美食" \
+  --speak "北京三日行程卡片已经画好放在第4页了，需要我继续补充餐饮推荐吗？" \
+  --mode speak --followup
+```
+
+Named multi-session routing (`~/.dsh/yunmo-workspace`):
+- The DSH plugin syncs unarchived sessions in the Yunmo workspace (`~/.dsh/yunmo-workspace`)
+  to Yunmo via `/ws/agent` (`sessions_sync`), so Yunmo knows named roles (e.g. `财务`, `行政`).
+- Calling `remote.agent.dispatch` with `target_session` routes to that exact or uniquely
+  matched session without altering the default XiaoBangShou session.
+- If the requested session name is missing, DSH refuses with the list of available sessions
+  (preventing ASR typos from spawning stray sessions) unless `create_session: true` is passed.
+
+Notification tiers and safety rules enforced by firmware:
+- `silent`: writes the 2-hour task ledger only; no sound.
+- `chime`: writes the ledger and plays the `helper_done` chime when playback is idle.
+- `speak`: injects into an active Qwen Realtime conversation if listening, or opens a
+  proactive announcement turn when idle (`--followup` keeps listening for 15 seconds so
+  the user can reply directly without repeating the wake word).
+- **Busy deferral**: if Yunmo is speaking, connecting, or playing audio, the callback is
+  queued (up to 120s) instead of interrupting ongoing speech.
+- **Quiet hours (23:00–08:00 local time)**: any `speak` or `chime` callback is
+  automatically downgraded to `silent`.
+- **Deduplication**: reporting the same `job_id` twice never triggers duplicate audio.

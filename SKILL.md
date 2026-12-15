@@ -41,6 +41,7 @@ python3 scripts/yunmo_discovery.py --json --save
 | 仅修改已有页面的某一条文本 | `python3 scripts/yunmo.py IP call fridge.page.element.control --args-file args.json` | 用稳定 ID `action=update`，不清屏 |
 | 自定义手写 `.layout` | `python3 scripts/quick_page_builder.py IP PAGE FILE --check --strict --sanitize` | 校验碰撞与缺字后再去掉 `--check` 推送；可加 `--preview out.png` |
 | 常驻首页 / 语音配置 / 千问实时 / 本地 Agent | `python3 scripts/yunmo.py IP home\|voice\|voice-config\|agent` | 写语音配置前先检查 `health.audio_ready` |
+| A2A 协作任务回传 / 查账本 | `python3 scripts/yunmo.py IP report --job ID --summary "..." [--mode silent\|chime\|speak] [--speak "..."] [--followup]` / `a2a-status` | 写入 2 小时跨唤醒上下文账本，并按分级静默/提示音/主动语音汇报（夜间 23:00-08:00 自动降级静默） |
 
 > **美化与文案提炼铁律**：墨水屏不是聊天窗口。把用户长段描述压缩为「短标题（≤8字）+ 核心要点（≤2~3行）+ 简短脚注」，留白 ≥ 40%。详细示例与参数见 [视觉美化手册](references/visual-playbook.md)。
 

@@ -77,6 +77,19 @@ def main(argv=None):
     voice_config.add_argument("--config-file", help="POST a revisioned JSON patch, or - for stdin")
     agent = sub.add_parser("agent", help="read Agent state or submit an explicit Agent API request")
     agent.add_argument("--request-file", help="JSON request object, or - for stdin; omitted sends op=get")
+    sub.add_parser("a2a-status", help="read Yunmo A2A task ledger and quiet_hours status")
+    report = sub.add_parser("report", help="report an A2A task completion/failure back to Yunmo")
+    report.add_argument("--job", dest="job_id", default="", help="A2A job_id for deduplication and ledger linking")
+    report.add_argument("--session", dest="session_name", default="",
+                        help="optional named desktop session/role (e.g. 财务, 行政) for ledger & voice attribution")
+    report.add_argument("--status", choices=("done", "failed"), default="done")
+    report.add_argument("--page", type=int, choices=range(0, 16), default=0, help="updated page (0 if none)")
+    report.add_argument("--summary", default="", help="concise result summary written to Yunmo's 2h context ledger")
+    report.add_argument("--speak", default="", help="optional spoken announcement text for --mode speak")
+    report.add_argument("--mode", choices=("silent", "chime", "speak"), default="",
+                        help="notification tier (default: speak if --speak is set, else chime)")
+    report.add_argument("--followup", action="store_true",
+                        help="keep Yunmo listening for ~15s after proactive speech so user can reply directly")
     call = sub.add_parser("call", help="call a documented MCP tool with a JSON args file")
     call.add_argument("tool")
     call.add_argument("--args-file", help="UTF-8 JSON object, or - for stdin; default {}")
@@ -99,6 +112,35 @@ def main(argv=None):
         body = read_json_object(args.request_file) if args.request_file else {"op": "get"}
         if not isinstance(body.get("op"), str) or not body["op"]:
             raise BuildError("Agent requests require a nonempty string op")
+    if args.command == "report":
+        summary = args.summary.strip()
+        speak = args.speak.strip()
+        job_id = args.job_id.strip()
+        session_name = args.session_name.strip()
+        if not summary and not speak:
+            raise BuildError("report requires --summary and/or --speak")
+        if len(job_id.encode("utf-8")) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in job_id):
+            raise BuildError("--job must be at most 64 UTF-8 bytes without control characters")
+        if len(session_name.encode("utf-8")) > 48 or any(ord(c) < 32 or ord(c) == 127 for c in session_name):
+            raise BuildError("--session must be at most 48 UTF-8 bytes without control characters")
+        if len(summary.encode("utf-8")) > 400:
+            raise BuildError("--summary must be at most 400 UTF-8 bytes")
+        if len(speak.encode("utf-8")) > 256:
+            raise BuildError("--speak must be at most 256 UTF-8 bytes")
+        notify_mode = args.mode or ("speak" if speak else "chime")
+        body = {
+            "status": args.status,
+            "page": args.page,
+            "summary": summary or speak,
+            "notify_mode": notify_mode,
+            "expect_followup": bool(args.followup),
+        }
+        if job_id:
+            body["job_id"] = job_id
+        if session_name:
+            body["session_name"] = session_name
+        if speak:
+            body["speak_text"] = speak
     if args.command == "call":
         if args.tool not in DOCUMENTED_TOOLS:
             raise BuildError("tool is outside the Yunmo display-control API")
@@ -147,6 +189,10 @@ def main(argv=None):
         result = client.http_json("/api/voice_config", body)
     elif args.command == "agent":
         result = client.http_json("/api/agent", body)
+    elif args.command == "a2a-status":
+        result = client.http_json("/api/a2a_result")
+    elif args.command == "report":
+        result = client.http_json("/api/a2a_result", body)
     elif args.command == "name":
         result = client.http_json("/api/device_name", None if args.new_name is None else {"name": args.new_name})
     else:

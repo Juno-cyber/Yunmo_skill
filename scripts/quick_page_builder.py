@@ -154,7 +154,8 @@ class DeviceClient:
     def http_json(self, path, body=None):
         """Small direct HTTP configuration/preview endpoints, without retries."""
         if path not in ("/api/home_page", "/api/device_name", "/api/websocket_url",
-                        "/api/voice_config", "/api/agent", "/api/diagnostics") and not (
+                        "/api/voice_config", "/api/agent", "/api/diagnostics",
+                        "/api/a2a_result") and not (
                 path.startswith("/api/page_layout?page=") and path.split("=")[-1] in map(str, range(1, 16))):
             raise BuildError("unsupported HTTP configuration/preview path")
         payload = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
