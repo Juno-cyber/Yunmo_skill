@@ -134,7 +134,13 @@ Named multi-session routing (`~/.dsh/yunmo-workspace`):
 - Calling `remote.agent.dispatch` with `target_session` routes to that exact or uniquely
   matched session without altering the default XiaoBangShou session.
 - If the requested session name is missing, DSH refuses with the list of available sessions
-  (preventing ASR typos from spawning stray sessions) unless `create_session: true` is passed.
+  (preventing ASR typos from spawning stray sessions) unless `create_session: true` is passed
+  alongside a non-empty `target_session`.
+- **Mid-task delivery (Plan A)**: by default, sending a new instruction to an active session
+  uses soft steering (`agent.steer`, `delivery_mode: "steer"`) at the nearest step boundary
+  without killing an in-flight tool call. Passing `interrupt: true` (when the user explicitly
+  asks to stop/cancel the previous task) triggers a hard interrupt (`agent.cancel({ kind: "user" })`
+  followed immediately by `agent.followup`).
 
 Notification tiers and safety rules enforced by firmware:
 - `silent`: writes the 2-hour task ledger only; no sound.

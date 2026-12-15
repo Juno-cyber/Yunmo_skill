@@ -518,6 +518,20 @@ class DshA2aSetupTests(unittest.TestCase):
                     self.assertTrue(received_acks[0]["job_id"].startswith("yunmo-"))
 
                     # Multi-session routing tests over real DSH + WS:
+                    # 0) create_session=True without target_session -> rejected safely (never silently falls back to default)
+                    send_ws_text(ws_sock_holder[0], json.dumps({
+                        "type": "task",
+                        "request_id": "req-create-empty",
+                        "task": "创建一个视频剪辑师会话",
+                        "create_session": True,
+                    }))
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and len(received_acks) < 2:
+                        time.sleep(0.05)
+                    self.assertEqual(received_acks[1]["request_id"], "req-create-empty")
+                    self.assertFalse(received_acks[1]["ok"])
+                    self.assertIn("target_session", received_acks[1]["error"])
+
                     # 1) Unmatched target_session without create_session -> rejected safely (A2)
                     send_ws_text(ws_sock_holder[0], json.dumps({
                         "type": "task",
@@ -526,11 +540,11 @@ class DshA2aSetupTests(unittest.TestCase):
                         "target_session": "财务",
                     }))
                     deadline = time.monotonic() + 6.0
-                    while time.monotonic() < deadline and len(received_acks) < 2:
+                    while time.monotonic() < deadline and len(received_acks) < 3:
                         time.sleep(0.05)
-                    self.assertEqual(received_acks[1]["request_id"], "req-missing-fin")
-                    self.assertFalse(received_acks[1]["ok"])
-                    self.assertIn("财务", received_acks[1]["error"])
+                    self.assertEqual(received_acks[2]["request_id"], "req-missing-fin")
+                    self.assertFalse(received_acks[2]["ok"])
+                    self.assertIn("财务", received_acks[2]["error"])
 
                     # 2) Explicit create_session=True creates & titles "财务" and "行政助理"
                     send_ws_text(ws_sock_holder[0], json.dumps({
@@ -542,10 +556,11 @@ class DshA2aSetupTests(unittest.TestCase):
                         "switch_page": False,
                     }))
                     deadline = time.monotonic() + 6.0
-                    while time.monotonic() < deadline and len(received_acks) < 3:
+                    while time.monotonic() < deadline and len(received_acks) < 4:
                         time.sleep(0.05)
-                    self.assertTrue(received_acks[2]["ok"])
-                    self.assertEqual(received_acks[2]["matched_session"], "财务")
+                    self.assertTrue(received_acks[3]["ok"])
+                    self.assertEqual(received_acks[3]["matched_session"], "财务")
+                    self.assertTrue(received_acks[3]["created_session"])
 
                     send_ws_text(ws_sock_holder[0], json.dumps({
                         "type": "task",
@@ -556,10 +571,10 @@ class DshA2aSetupTests(unittest.TestCase):
                         "switch_page": False,
                     }))
                     deadline = time.monotonic() + 6.0
-                    while time.monotonic() < deadline and len(received_acks) < 4:
+                    while time.monotonic() < deadline and len(received_acks) < 5:
                         time.sleep(0.05)
-                    self.assertTrue(received_acks[3]["ok"])
-                    self.assertEqual(received_acks[3]["matched_session"], "行政助理")
+                    self.assertTrue(received_acks[4]["ok"])
+                    self.assertEqual(received_acks[4]["matched_session"], "行政助理")
 
                     # Wait for both named sessions to appear in GET /a2a/sessions
                     sessions_snap = None
@@ -586,11 +601,13 @@ class DshA2aSetupTests(unittest.TestCase):
                         "switch_page": False,
                     }))
                     deadline = time.monotonic() + 6.0
-                    while time.monotonic() < deadline and len(received_acks) < 5:
+                    while time.monotonic() < deadline and len(received_acks) < 6:
                         time.sleep(0.05)
-                    self.assertTrue(received_acks[4]["ok"])
-                    self.assertEqual(received_acks[4]["matched_session"], "行政助理")
-                    self.assertEqual(received_acks[4]["session_id"], adm_id)
+                    self.assertTrue(received_acks[5]["ok"])
+                    self.assertEqual(received_acks[5]["matched_session"], "行政助理")
+                    self.assertEqual(received_acks[5]["session_id"], adm_id)
+                    self.assertEqual(received_acks[5]["delivery_mode"], "steer")
+                    self.assertFalse(received_acks[5]["interrupt"])
 
                     send_ws_text(ws_sock_holder[0], json.dumps({
                         "type": "task",
@@ -600,11 +617,30 @@ class DshA2aSetupTests(unittest.TestCase):
                         "switch_page": False,
                     }))
                     deadline = time.monotonic() + 6.0
-                    while time.monotonic() < deadline and len(received_acks) < 6:
+                    while time.monotonic() < deadline and len(received_acks) < 7:
                         time.sleep(0.05)
-                    self.assertTrue(received_acks[5]["ok"])
-                    self.assertEqual(received_acks[5]["matched_session"], "财务")
-                    self.assertEqual(received_acks[5]["session_id"], fin_id)
+                    self.assertTrue(received_acks[6]["ok"])
+                    self.assertEqual(received_acks[6]["matched_session"], "财务")
+                    self.assertEqual(received_acks[6]["session_id"], fin_id)
+                    self.assertEqual(received_acks[6]["delivery_mode"], "steer")
+
+                    # 4) Explicit hard interrupt (Plan A: cancel + followup)
+                    send_ws_text(ws_sock_holder[0], json.dumps({
+                        "type": "task",
+                        "request_id": "req-interrupt-fin",
+                        "task": "停下来，先别算差旅费了，改为核对本月房租发票",
+                        "target_session": "财务",
+                        "interrupt": True,
+                        "switch_page": False,
+                    }))
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and len(received_acks) < 8:
+                        time.sleep(0.05)
+                    self.assertTrue(received_acks[7]["ok"])
+                    self.assertEqual(received_acks[7]["matched_session"], "财务")
+                    self.assertEqual(received_acks[7]["session_id"], fin_id)
+                    self.assertEqual(received_acks[7]["delivery_mode"], "interrupt")
+                    self.assertTrue(received_acks[7]["interrupt"])
 
                     # Uncheck device -> switches to selected mode, disconnects WS, persists to yunmo-a2a.json
                     status, _, off_snap = http_json(
