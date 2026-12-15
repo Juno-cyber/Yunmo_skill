@@ -136,11 +136,13 @@ Named multi-session routing (`~/.dsh/yunmo-workspace`):
 - If the requested session name is missing, DSH refuses with the list of available sessions
   (preventing ASR typos from spawning stray sessions) unless `create_session: true` is passed
   alongside a non-empty `target_session`.
-- **Mid-task delivery (Plan A)**: by default, sending a new instruction to an active session
-  uses soft steering (`agent.steer`, `delivery_mode: "steer"`) at the nearest step boundary
-  without killing an in-flight tool call. Passing `interrupt: true` (when the user explicitly
-  asks to stop/cancel the previous task) triggers a hard interrupt (`agent.cancel({ kind: "user" })`
-  followed immediately by `agent.followup`).
+- **Immediate delivery & mid-task interruption (`delivery_mode: "interrupt"` default)**:
+  every voice instruction immediately opens its own visible turn via `agent.followup()`.
+  If the target session is actively running (`agent.status !== "idle"`), the plugin calls
+  `agent.cancel({ kind: "user" })` first and immediately latches `agent.followup()` behind it,
+  so every message appears in chat and starts running right away instead of sitting hidden in
+  `next-step` behind a slow tool call. Callers can still explicitly opt into
+  `delivery_mode: "steer"` or `"queue"` if needed.
 
 Notification tiers and safety rules enforced by firmware:
 - `silent`: writes the 2-hour task ledger only; no sound.

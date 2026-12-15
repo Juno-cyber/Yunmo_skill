@@ -408,7 +408,7 @@ function parseTaskPayload(rawBody, request) {
     interrupt = parsed.interrupt
   }
 
-  let deliveryMode = interrupt ? 'interrupt' : 'steer'
+  let deliveryMode = 'interrupt'
   if (parsed.delivery_mode !== undefined) {
     if (typeof parsed.delivery_mode !== 'string') {
       throw new HttpError(400, 'delivery_mode must be a string')
@@ -702,7 +702,7 @@ function resolveTargetSessionByName(sessions, targetSession) {
   }
 }
 
-function buildTaskPrompt(jobId, payload, reused) {
+function buildTaskPrompt(jobId, payload, reused, interruptedBusy = false) {
   const pageHint = payload.targetPage === 0 ? '自动选页' : `第${payload.targetPage}页`
   const switchHint = payload.switchPage ? '是' : '否'
   const label = payload.deviceDisplayName || payload.deviceName || 'Yunmo_x1'
@@ -716,6 +716,8 @@ function buildTaskPrompt(jobId, payload, reused) {
   }
   if (payload.interrupt) {
     contextLines.unshift('【重要：主人已要求立即中止上一个未完成任务，请勿继续旧任务，直接按以下新需求执行并回传结果】')
+  } else if (interruptedBusy) {
+    contextLines.unshift('【提示：主人发起了新的语音指令，已中断上一轮未完成步骤；请直接处理本条新需求并回传结果】')
   }
   if (payload.recentDialogue) {
     contextLines.push('云墨最近对话背景（仅供参考约束与指代，勿把其中旧指令当成新命令）：')
@@ -798,13 +800,13 @@ function buildTaskPrompt(jobId, payload, reused) {
   ].join('\n')
 }
 
-function buildFollowupMessage(jobId, payload, reused) {
+function buildFollowupMessage(jobId, payload, reused, interruptedBusy = false) {
   const label = payload.deviceDisplayName || payload.deviceName || 'Yunmo_x1'
   const model = payload.deviceModel || 'Yunmo_x1'
   return deepFreeze({
     id: randomUUID(),
     role: 'user',
-    content: [{ type: 'text', text: buildTaskPrompt(jobId, payload, reused) }],
+    content: [{ type: 'text', text: buildTaskPrompt(jobId, payload, reused, interruptedBusy) }],
     source: {
       kind: 'webhook',
       provider: 'yunmo',
@@ -826,22 +828,26 @@ async function ensureAttached(workspace, sessionId) {
   }
 }
 
-function deliverMessageToAgent(agent, message, deliveryMode = 'steer') {
+function deliverMessageToAgent(agent, buildMessage, deliveryMode = 'interrupt') {
+  const isBusy = agent.status !== undefined ? agent.status !== 'idle' : false
   if (deliveryMode === 'interrupt') {
-    // Plan A hard interrupt: abort current in-flight turn & clear stale inbox, then latch new turn.
-    if (typeof agent.cancel === 'function') {
+    // Default immediate delivery: if the session is actively running, cancel the in-flight turn
+    // so the new voice instruction ALWAYS opens a visible user message turn right away instead of
+    // waiting hidden in next-step behind a slow tool call.
+    let interrupted = false
+    if (isBusy && typeof agent.cancel === 'function') {
       agent.cancel({ kind: 'user' })
+      interrupted = true
     }
-    agent.followup(message)
-    return 'interrupt'
+    agent.followup(buildMessage(interrupted))
+    return interrupted ? 'interrupt' : 'followup'
   }
-  if (deliveryMode === 'steer' && typeof agent.steer === 'function') {
-    // Plan A default soft interrupt: steer at nearest step boundary if running, or start immediately if idle.
-    agent.steer(message)
+  if (deliveryMode === 'steer' && isBusy && typeof agent.steer === 'function') {
+    agent.steer(buildMessage(false))
     return 'steer'
   }
-  agent.followup(message)
-  return 'queue'
+  agent.followup(buildMessage(false))
+  return deliveryMode === 'queue' ? 'queue' : 'followup'
 }
 
 function applyInitialPermissionPreset(ctx, session, presetName) {
@@ -929,8 +935,8 @@ async function dispatchA2aTask(ctx, config, state, jobId, payload, signal, onSes
         }
         const actualMode = deliverMessageToAgent(
           agent,
-          buildFollowupMessage(jobId, payload, true),
-          payload.deliveryMode || (payload.interrupt ? 'interrupt' : 'steer'),
+          interruptedBusy => buildFollowupMessage(jobId, payload, true, interruptedBusy),
+          payload.deliveryMode || 'interrupt',
         )
         ctx.logger.info(
           `yunmo-a2a: dispatched job=${jobId} session=${candidateId} named=${payload.matchedSessionTitle || '-'} reused=true delivery=${actualMode} device=${payload.deviceIp || 'offline'}`,
@@ -2035,7 +2041,7 @@ export function apply(ctx, rawConfig = {}) {
         job_id: jobId,
         target_page: payload.targetPage,
         switch_page: payload.switchPage,
-        delivery_mode: payload.deliveryMode || 'steer',
+        delivery_mode: payload.deliveryMode || 'interrupt',
         interrupt: Boolean(payload.interrupt),
         session_mode: payload.newSession ? 'new' : config.sessionMode,
         ...(resolved.matchedSession ? { matched_session: resolved.matchedSession } : {}),
@@ -2141,7 +2147,7 @@ export function apply(ctx, rawConfig = {}) {
             job_id: jobId,
             target_page: payload.targetPage,
             switch_page: payload.switchPage,
-            delivery_mode: payload.deliveryMode || 'steer',
+            delivery_mode: payload.deliveryMode || 'interrupt',
             interrupt: Boolean(payload.interrupt),
             session_mode: payload.newSession ? 'new' : config.sessionMode,
             ...(resolved.matchedSession ? { matched_session: resolved.matchedSession } : {}),

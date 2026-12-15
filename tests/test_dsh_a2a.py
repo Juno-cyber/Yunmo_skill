@@ -606,7 +606,7 @@ class DshA2aSetupTests(unittest.TestCase):
                     self.assertTrue(received_acks[5]["ok"])
                     self.assertEqual(received_acks[5]["matched_session"], "行政助理")
                     self.assertEqual(received_acks[5]["session_id"], adm_id)
-                    self.assertEqual(received_acks[5]["delivery_mode"], "steer")
+                    self.assertEqual(received_acks[5]["delivery_mode"], "interrupt")
                     self.assertFalse(received_acks[5]["interrupt"])
 
                     send_ws_text(ws_sock_holder[0], json.dumps({
@@ -614,6 +614,7 @@ class DshA2aSetupTests(unittest.TestCase):
                         "request_id": "req-route-fin",
                         "task": "统计本季度差旅费",
                         "target_session": "财务",
+                        "delivery_mode": "queue",
                         "switch_page": False,
                     }))
                     deadline = time.monotonic() + 6.0
@@ -622,9 +623,9 @@ class DshA2aSetupTests(unittest.TestCase):
                     self.assertTrue(received_acks[6]["ok"])
                     self.assertEqual(received_acks[6]["matched_session"], "财务")
                     self.assertEqual(received_acks[6]["session_id"], fin_id)
-                    self.assertEqual(received_acks[6]["delivery_mode"], "steer")
+                    self.assertEqual(received_acks[6]["delivery_mode"], "queue")
 
-                    # 4) Explicit hard interrupt (Plan A: cancel + followup)
+                    # 4) Explicit hard interrupt (cancel-if-busy + followup)
                     send_ws_text(ws_sock_holder[0], json.dumps({
                         "type": "task",
                         "request_id": "req-interrupt-fin",
